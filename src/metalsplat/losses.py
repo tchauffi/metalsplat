@@ -36,9 +36,43 @@ def _gaussian_window(
 
 
 def ssim(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    window_size: int = 11,
+    sigma: float = 1.5,
+    fused: bool = True,
+) -> torch.Tensor:
+    """pred, target: (H, W, C) in [0, 1]. Returns scalar mean SSIM over the image.
+
+    On MPS this runs the fused Metal kernel (metalsplat.ops.ssim), which
+    computes the same value and `pred` gradient as `_ssim_torch` in a
+    fraction of the time: the five 2D depthwise convolutions below, and
+    their backward, were ~40% of a training step at 800x800. It falls back
+    to `_ssim_torch` off MPS, for non-float32 inputs, and when `target`
+    needs a gradient (the kernel only differentiates `pred`). `fused=False`
+    forces the PyTorch version.
+    """
+    if (
+        fused
+        and pred.device.type == "mps"
+        and pred.dtype == torch.float32
+        and target.dtype == torch.float32
+        and target.device == pred.device
+        and pred.dim() == 3
+        and window_size % 2 == 1
+        and not target.requires_grad
+    ):
+        from metalsplat.ops.ssim import fused_ssim
+
+        return fused_ssim(pred, target, window_size, sigma)
+    return _ssim_torch(pred, target, window_size, sigma)
+
+
+def _ssim_torch(
     pred: torch.Tensor, target: torch.Tensor, window_size: int = 11, sigma: float = 1.5
 ) -> torch.Tensor:
-    """pred, target: (H, W, C) in [0, 1]. Returns scalar mean SSIM over the image."""
+    """The plain-PyTorch SSIM: reference for the fused kernel, and the
+    fallback wherever it does not apply."""
     pred_c = pred.permute(2, 0, 1).unsqueeze(0)  # (1, C, H, W)
     target_c = target.permute(2, 0, 1).unsqueeze(0)
     channels = pred_c.shape[1]
@@ -83,11 +117,14 @@ def psnr(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 def gaussian_splatting_loss(
-    pred: torch.Tensor, target: torch.Tensor, lambda_dssim: float = DEFAULT_LAMBDA_DSSIM
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    lambda_dssim: float = DEFAULT_LAMBDA_DSSIM,
+    fused_ssim: bool = True,
 ) -> torch.Tensor:
     """pred, target: (H, W, C) in [0, 1]. The standard 3DGS training loss."""
     l1 = (pred - target).abs().mean()
-    d_ssim = (1.0 - ssim(pred, target)) / 2.0
+    d_ssim = (1.0 - ssim(pred, target, fused=fused_ssim)) / 2.0
     return (1.0 - lambda_dssim) * l1 + lambda_dssim * d_ssim
 
 
