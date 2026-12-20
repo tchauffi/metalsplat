@@ -136,25 +136,27 @@ class SparseAdam(torch.optim.Optimizer):
         lr: float = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
+        fused: bool = True,
     ):
         defaults = {"lr": lr, "betas": betas, "eps": eps}
         super().__init__(params, defaults)
+        self.fused = fused
 
     @torch.no_grad()
     def step(self, visible: torch.Tensor) -> None:  # type: ignore[override]
         """`visible`: (N,) bool, True for gaussians rendered this step.
 
         Every parameter's first dimension must be the gaussian count N.
+
+        On MPS each parameter is updated by one fused Metal kernel
+        (kernels/adam.metal) that reads the mask directly. The PyTorch path
+        below -- gather the visible rows, update, scatter back -- launched
+        ~15 small ops per parameter plus a nonzero() that stalls the CPU on
+        the GPU, which made the optimizer ~25% of a training step on a 24k
+        gaussian model. Both paths do the same arithmetic; `fused=False` at
+        construction forces the PyTorch one.
         """
-        # `p[visible]` (get or set) re-derives row indices from the mask via
-        # an internal nonzero() scan on every single use; the straightforward
-        # version of this method used that idiom seven times per parameter.
-        # With N in the millions and half a dozen per-gaussian parameter
-        # tensors, that's dozens of redundant full-length mask scans per
-        # step. Deriving the indices once and reusing them via
-        # index_select/index_copy_ below avoids that; the arithmetic is
-        # otherwise unchanged.
-        idx = visible.nonzero(as_tuple=True)[0]
+        idx = None  # visible row indices, computed lazily for the torch path
         for group in self.param_groups:
             lr = group["lr"]
             beta1, beta2 = group["betas"]
@@ -172,14 +174,30 @@ class SparseAdam(torch.optim.Optimizer):
 
                 state = self.state[p]
                 if len(state) == 0:
-                    state["step"] = torch.zeros((), device=p.device)
+                    # A CPU scalar: bias correction is computed on the host
+                    # every step, and a device counter would need a GPU
+                    # readback to do that.
+                    state["step"] = torch.zeros(())
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
+                elif state["step"].device.type != "cpu":
+                    state["step"] = state["step"].cpu()
 
                 state["step"] += 1
-                step = state["step"]
-                exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
+                step = float(state["step"])
+                bias_correction1 = 1 - beta1**step
+                bias_correction2 = 1 - beta2**step
 
+                if self.fused and p.device.type == "mps" and p.dtype == torch.float32:
+                    self._step_fused(
+                        p, state, visible, lr_scale, lr / bias_correction1,
+                        bias_correction2, beta1, beta2, eps,
+                    )  # fmt: skip
+                    continue
+
+                if idx is None:
+                    idx = visible.nonzero(as_tuple=True)[0]
+                exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
                 grad = p.grad.index_select(0, idx)
                 avg = (
                     exp_avg.index_select(0, idx).mul_(beta1).add_(grad, alpha=1 - beta1)
@@ -192,13 +210,58 @@ class SparseAdam(torch.optim.Optimizer):
                 exp_avg.index_copy_(0, idx, avg)
                 exp_avg_sq.index_copy_(0, idx, avg_sq)
 
-                bias_correction1 = 1 - beta1**step
-                bias_correction2 = 1 - beta2**step
                 denom = (avg_sq / bias_correction2).sqrt_().add_(eps)
                 update = avg.div(denom).mul_(lr / bias_correction1)
                 if lr_scale is not None:
                     update.mul_(lr_scale)
                 p.index_copy_(0, idx, p.index_select(0, idx) - update)
+
+    @staticmethod
+    def _step_fused(
+        p, state, visible, lr_scale, step_size, bias_correction2, beta1, beta2, eps
+    ) -> None:
+        from metalsplat.kernels import load as load_kernel
+
+        n = p.shape[0]
+        total = p.numel()
+        if total == 0:
+            return
+        d = total // n
+        # The kernel writes these in place, so they must be the very tensors
+        # the caller holds, not contiguous copies of them.
+        for name, t in (
+            ("param", p),
+            ("exp_avg", state["exp_avg"]),
+            ("exp_avg_sq", state["exp_avg_sq"]),
+        ):
+            if not t.is_contiguous():
+                raise ValueError(f"SparseAdam's fused step needs a contiguous {name}")
+        grad = p.grad.contiguous()
+        mask = visible.to(device=p.device, dtype=torch.bool).contiguous()
+
+        if lr_scale is not None:
+            # Broadcast to one multiplier per element of a gaussian's row,
+            # cached on the state (it only changes with the parameter shape).
+            cached = state.get("_lr_scale_flat")
+            if cached is None or cached.numel() != d:
+                cached = (
+                    torch.as_tensor(lr_scale, dtype=torch.float32)
+                    .to(p.device)
+                    .expand(p.shape[1:])
+                    .contiguous()
+                    .reshape(d)
+                )
+                state["_lr_scale_flat"] = cached
+            scale, has_scale = cached, True
+        else:
+            scale, has_scale = grad, False  # a placeholder binding, never read
+
+        load_kernel("adam").sparse_adam_step(
+            p, grad, state["exp_avg"], state["exp_avg_sq"], mask, scale,
+            has_scale, d, total, float(step_size), float(bias_correction2),
+            float(beta1), float(beta2), float(eps),
+            threads=total,
+        )  # fmt: skip
 
 
 def sh_lr_scale(raw_sh: torch.Tensor, rest_factor: float = 1.0 / 20.0) -> torch.Tensor:
