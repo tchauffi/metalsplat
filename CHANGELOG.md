@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- SSIM and `SparseAdam` now run as fused Metal kernels on MPS. SSIM
+  forward+backward is 8x faster at 800x800, and a 30k-step NeRF-Synthetic
+  lego run trains 2.2x faster (42.8 -> 19.8 min) at the same test quality.
+  `ssim(fused=False)`, `gaussian_splatting_loss(fused_ssim=False)` and
+  `SparseAdam(fused=False)` select the previous PyTorch implementations.
+
+### Fixed
+
+- `SparseAdam` leaked ~1.5 MB of host memory per step on MPS (~13 GB by
+  step 15k of a 30k-step run): its PyTorch path ran element-wise ops on a
+  visible-row count that changes every step, and MPS caches a compiled
+  graph per shape. The fused kernel has no shape-dependent ops.
+
 ## [0.2.0] - 2026-09-21
 
 ### Added
