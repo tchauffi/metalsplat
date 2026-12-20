@@ -166,19 +166,39 @@ uv run --group eval python examples/evaluate_blender.py \
     --ply examples/blender_out/lego/lego.ply --data path/to/nerf_synthetic/lego
 ```
 
-On lego, 30k steps at 800x800 in 14 minutes on an M-series GPU:
+All 8 scenes, 30k steps at 800x800 on an M-series GPU, scored on the 200
+test views each:
 
-| | PSNR | SSIM | LPIPS | Gaussians | Render |
-|---|---|---|---|---|---|
-| plain 3DGS (default) | 35.27 | 0.9818 | 0.0212 | 196k | 132 fps |
-| `--filter3d --antialias` (Mip-Splatting) | 34.93 | 0.9817 | 0.0230 | 396k | 98 fps |
+| Scene | PSNR | SSIM | LPIPS | Gaussians | Train | Render | 3DGS paper PSNR |
+|---|---|---|---|---|---|---|---|
+| chair | 35.43 | 0.9869 | 0.0163 | 308k | 16.4 min | 108 fps | 35.83 |
+| drums | 25.94 | 0.9529 | 0.0466 | 247k | 13.4 min | 134 fps | 26.15 |
+| ficus | 34.70 | 0.9870 | 0.0134 | 146k | 9.4 min | 222 fps | 34.87 |
+| hotdog | 37.37 | 0.9846 | 0.0285 | 171k | 14.0 min | 134 fps | 37.72 |
+| lego | 35.52 | 0.9826 | 0.0199 | 245k | 15.0 min | 126 fps | 35.78 |
+| materials | 30.03 | 0.9612 | 0.0441 | 216k | 13.4 min | 143 fps | 30.00 |
+| mic | 35.03 | 0.9906 | 0.0090 | 226k | 14.4 min | 116 fps | 35.36 |
+| ship | 30.48 | 0.9039 | 0.1280 | 343k | 22.0 min | 79 fps | 30.80 |
+| **mean** | **33.06** | **0.9687** | **0.0382** | 238k | 118 min total | | **33.31** |
 
-The published 3DGS figure for lego is 35.8. Rendering is plain 3DGS by
-default because the Mip-Splatting options cost quality at the training
-resolution, and `--antialias` produces a model that other viewers cannot
-reproduce (see the script's docstring). The views 3DGS does worst on here
-(`r_2`-`r_12`, ~25 dB) show a sharp specular highlight that degree-3 SH
-under an L1 loss does not fit.
+Two defaults differ from `examples/train_garden.py`, both decided by
+ablations on these scenes:
+
+- **Plain 3DGS rendering.** The Mip-Splatting 3D filter keeps gaussians
+  from getting thinner than ~0.45 px, which cost 0.95 dB on lego at
+  800x800 (2.4 dB at 400x400). Its anti-aliasing opacity compensation
+  depends on the view and cannot be stored in a `.ply`, so other viewers
+  (Blender add-ons included) render such a model washed out. Both stay
+  available as `--filter3d` and `--antialias`.
+- **A fixed densification threshold** (1.5e-6). Calibrating it from the
+  first densify round, as the garden script does, put it anywhere from
+  4.7e-7 to 5.4e-6 across these scenes: ficus and mic stalled at 13k-39k
+  gaussians (1.3-1.4 dB short), hotdog and ship grew past 600k and trained
+  for 35 minutes. `--calibrate-densify` restores it; with it the mean was
+  32.81.
+
+The views 3DGS does worst on in lego (`r_2`-`r_12`, ~25 dB) show a sharp
+specular highlight that degree-3 SH under an L1 loss does not fit.
 
 ## Architecture
 

@@ -6,14 +6,16 @@ the *final* model on every `test` view (200). No checkpoint is selected on
 test views -- the periodic evals are only progress logging.
 
 The optimisation is the pipeline of examples/train_garden.py (L1 +
-D-SSIM, SparseAdam, AbsGS densification with a calibrated threshold,
+D-SSIM, SparseAdam, AbsGS densification at a fixed threshold,
 opacity resets, SH degree 3), with what the data calls for: random init
 instead of SfM points, a white background, and no loss-driven seeding
 (that exists to fill sky gaps a sparse point cloud never reached; a random
 cube init already covers the volume).
 
 Rendering is plain 3DGS by default: no Mip-Splatting 3D filter and no
-anti-aliasing opacity compensation. On lego (800x800, 200 test views):
+anti-aliasing opacity compensation. On lego (800x800, 200 test views;
+these three runs used the first-round calibrated densify threshold, see
+DENSIFY_GRAD_THRESHOLD):
 
     plain 3DGS (default)            35.27 PSNR  0.9818 SSIM  0.0212 LPIPS
     --filter3d --antialias          34.93       0.9817       0.0230
@@ -75,7 +77,18 @@ LAMBDA_DSSIM = 0.2
 DENSIFY_START = 500
 DENSIFY_STOP = 15_000
 DENSIFY_INTERVAL = 100
-DENSIFY_GRAD_PERCENTILE = 0.9
+# Absolute bar on a gaussian's average screen-space (AbsGS) gradient for
+# it to split or clone, the same for every scene, as in the reference 3DGS.
+# examples/train_garden.py instead calibrates it as the 90th percentile of
+# the first densify round, which is fragile on these scenes: the random
+# init is mostly pruned before that round, so what survives decides the bar.
+# Across the 8 scenes it landed anywhere from 4.7e-7 to 5.4e-6. On ficus
+# and mic (thin objects, high bars) that stalled densification at 13k-39k
+# gaussians, 1.3-1.4 dB below the reference; on hotdog and ship (low bars)
+# it grew 600k+ and trained for 35 minutes. Tuned at 800x800: the gradient
+# is in pixels, so other resolutions shift it.
+DENSIFY_GRAD_THRESHOLD = 1.5e-6
+DENSIFY_GRAD_PERCENTILE = 0.9  # only with --calibrate-densify
 DENSIFY_MAX_POINTS = 5_000_000
 PRUNE_MAX_WORLD_FRACTION = 0.1
 PERCENT_DENSE = 0.01
@@ -166,6 +179,19 @@ def main() -> None:
         default=0.3,
         help="screen-space dilation variance in px^2 (Mip-Splatting uses 0.1)",
     )
+    parser.add_argument(
+        "--densify-threshold",
+        type=float,
+        default=DENSIFY_GRAD_THRESHOLD,
+        help="absolute densification threshold on the average screen-space "
+        "gradient (default %(default)g)",
+    )
+    parser.add_argument(
+        "--calibrate-densify",
+        action="store_true",
+        help="instead calibrate the threshold as the 90th percentile of the "
+        "first densify round, as examples/train_garden.py does",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -250,7 +276,8 @@ def main() -> None:
     state = GaussianTrainingState(
         model, make_optimizer, filter_3d=compute_filter_3d(model)
     )
-    densify_threshold = None
+    # None = calibrate on the first round (--calibrate-densify).
+    densify_threshold = None if args.calibrate_densify else args.densify_threshold
     n_train = len(train.cameras)
 
     start = time.time()
@@ -379,6 +406,8 @@ def main() -> None:
         "iterations": num_iters,
         "fused_kernels": fused,
         "seed": args.seed,
+        "densify_threshold": densify_threshold,
+        "densify_threshold_calibrated": args.calibrate_densify,
         "downscale": args.downscale,
         "filter_3d_scale": filter_3d_scale,
         "antialias": ANTIALIAS,

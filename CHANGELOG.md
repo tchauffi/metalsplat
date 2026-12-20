@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `random_init_points`) and benchmark scripts: `examples/train_blender.py`
   (standard protocol, all 200 test views) and `examples/evaluate_blender.py`
   (PSNR, SSIM and LPIPS-VGG; LPIPS is in the optional `eval` dependency
-  group). Lego: 35.27 PSNR / 0.9818 SSIM / 0.0212 LPIPS in 14 minutes.
+  group). Plain 3DGS rendering and a fixed densification threshold by
+  default: 33.06 PSNR / 0.9687 SSIM / 0.0382 LPIPS averaged over the 8
+  scenes, against 33.31 PSNR for the 3DGS paper.
 
 ### Changed
 
