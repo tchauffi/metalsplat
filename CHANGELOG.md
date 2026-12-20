@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group). Plain 3DGS rendering and a fixed densification threshold by
   default: 33.06 PSNR / 0.9687 SSIM / 0.0382 LPIPS averaged over the 8
   scenes, against 33.31 PSNR for the 3DGS paper.
+- `metalsplat.strategy`: densification as swappable strategies.
+  `DefaultStrategy` is the existing 3DGS adaptive density control (split,
+  clone, prune, opacity reset); `MCMCStrategy` is 3DGS-MCMC (fixed budget,
+  relocation of dead gaussians, opacity-gated position noise, opacity and
+  scale regularisation). `examples/train_blender.py --strategy mcmc
+  --cap-max N` selects it.
 
 ### Changed
 

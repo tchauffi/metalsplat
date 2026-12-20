@@ -31,6 +31,8 @@ model looks the same in every viewer.
 Usage:
     uv run python examples/train_blender.py --data ~/Downloads/chair
     uv run python examples/train_blender.py --data ~/Downloads/lego --iters 7000
+    uv run python examples/train_blender.py --data ~/Downloads/lego \
+        --strategy mcmc --cap-max 245000
 """
 
 from __future__ import annotations
@@ -46,10 +48,10 @@ from metalsplat import GaussianModel, save_ply
 from metalsplat import render as _render
 from metalsplat.camera import camera_extent
 from metalsplat.data.blender import load_blender_scene, random_init_points
-from metalsplat.densify import densify_and_prune, prune_low_opacity, reset_opacity
 from metalsplat.filter3d import compute_3d_filter
 from metalsplat.losses import gaussian_splatting_loss, psnr, ssim
 from metalsplat.optim import SparseAdam, sh_lr_scale
+from metalsplat.strategy import DefaultStrategy, MCMCStrategy, mcmc_noise_lr_for
 from metalsplat.training import (
     GaussianTrainingState,
     calibrate_initial_scale,
@@ -98,6 +100,9 @@ OPACITY_RESET_VALUE = 0.01
 PRUNE_START = 100
 PRUNE_INTERVAL = 100
 PRUNE_OPACITY_THRESH = 0.005
+# --strategy mcmc: the reference's default budget. For a comparison with
+# the default strategy, pass that run's final gaussian count instead.
+MCMC_CAP_MAX = 1_000_000
 
 # Ablation switches, set from the command line (see main()).
 ANTIALIAS = False  # Mip-Splatting opacity compensation; --antialias
@@ -192,6 +197,19 @@ def main() -> None:
         help="instead calibrate the threshold as the 90th percentile of the "
         "first densify round, as examples/train_garden.py does",
     )
+    parser.add_argument(
+        "--strategy",
+        choices=("default", "mcmc"),
+        default="default",
+        help="densification: 3DGS adaptive density control, or 3DGS-MCMC "
+        "with a fixed budget (see metalsplat.strategy)",
+    )
+    parser.add_argument(
+        "--cap-max",
+        type=int,
+        default=MCMC_CAP_MAX,
+        help="with --strategy mcmc: the gaussian budget (default %(default)d)",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -202,7 +220,9 @@ def main() -> None:
     filter_3d_scale = FILTER_3D_SCALE if args.filter3d else 0.0
     fused = not args.classical
     out_dir = args.out or Path(__file__).parent / "blender_out" / (
-        scene_name + ("" if fused else "_classical")
+        scene_name
+        + ("" if fused else "_classical")
+        + ("_mcmc" if args.strategy == "mcmc" else "")
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     num_iters = args.iters
@@ -276,16 +296,35 @@ def main() -> None:
     state = GaussianTrainingState(
         model, make_optimizer, filter_3d=compute_filter_3d(model)
     )
-    # None = calibrate on the first round (--calibrate-densify).
-    densify_threshold = None if args.calibrate_densify else args.densify_threshold
+    if args.strategy == "mcmc":
+        strategy = MCMCStrategy(
+            cap_max=args.cap_max, noise_lr=mcmc_noise_lr_for(lr_means_init, extent)
+        )
+    else:
+        strategy = DefaultStrategy(
+            split_scale=split_scale,
+            max_world_size=max_world_size,
+            # None = calibrate on the first round (--calibrate-densify).
+            grad_threshold=None if args.calibrate_densify else args.densify_threshold,
+            grad_percentile=DENSIFY_GRAD_PERCENTILE,
+            max_points=DENSIFY_MAX_POINTS,
+            densify_start=DENSIFY_START,
+            densify_stop=DENSIFY_STOP,
+            densify_interval=DENSIFY_INTERVAL,
+            reset_interval=OPACITY_RESET_INTERVAL,
+            reset_stop=OPACITY_RESET_STOP,
+            reset_value=OPACITY_RESET_VALUE,
+            prune_start=PRUNE_START,
+            prune_interval=PRUNE_INTERVAL,
+            prune_opacity=PRUNE_OPACITY_THRESH,
+        )
     n_train = len(train.cameras)
 
     start = time.time()
     for step in range(1, num_iters + 1):
         t = step / num_iters
-        state.optimizer.param_groups[0]["lr"] = (
-            lr_means_init * (lr_means_final / lr_means_init) ** t
-        )
+        lr_means = lr_means_init * (lr_means_final / lr_means_init) ** t
+        state.optimizer.param_groups[0]["lr"] = lr_means
 
         idx = int(torch.randint(n_train, (1,)).item())
         cam, target = train.cameras[idx], train.images[idx]
@@ -296,12 +335,12 @@ def main() -> None:
             cam,
             background=background,
             return_aux=True,
-            abs_grad_accum=state.grad_accum,
+            abs_grad_accum=state.grad_accum if strategy.needs_grad_accum else None,
             filter_3d=state.filter_3d,
         )
         loss = gaussian_splatting_loss(
             aux.image, target, lambda_dssim=LAMBDA_DSSIM, fused_ssim=fused
-        )
+        ) + strategy.regularization(state.model)
         loss.backward()
         visible = aux.valid > 0.5
         state.optimizer.step(visible)
@@ -316,39 +355,9 @@ def main() -> None:
                 flush=True,
             )
 
-        if DENSIFY_START <= step <= DENSIFY_STOP and step % DENSIFY_INTERVAL == 0:
-            prune_large = step > OPACITY_RESET_INTERVAL
-            model, stats = densify_and_prune(
-                state.model,
-                state.grad_accum,
-                state.grad_count,
-                scene_scale=split_scale,
-                grad_percentile=DENSIFY_GRAD_PERCENTILE,
-                max_points=DENSIFY_MAX_POINTS,
-                grad_threshold=densify_threshold,
-                max_world_size=max_world_size if prune_large else None,
-            )
-            if densify_threshold is None and stats.grad_threshold is not None:
-                densify_threshold = stats.grad_threshold
-                print(
-                    f"  densify threshold fixed at {densify_threshold:.3e}", flush=True
-                )
-            state.replace_model(model, stats.source_index, stats.parent_index)
-            state.reset_accumulators()
-
-        # Strictly before the stop, as the reference does (`iteration <
-        # densify_until_iter`): a reset on the last densify step has no
-        # densification after it to benefit from, only recovery to pay for.
-        if step < OPACITY_RESET_STOP and step % OPACITY_RESET_INTERVAL == 0:
-            reset_opacity(
-                state.model, value=OPACITY_RESET_VALUE, optimizer=state.optimizer
-            )
-
-        if PRUNE_START <= step and step % PRUNE_INTERVAL == 0:
-            model, _, prune_index = prune_low_opacity(
-                state.model, prune_opacity_thresh=PRUNE_OPACITY_THRESH
-            )
-            state.replace_model(model, prune_index)
+        message = strategy.step(state, step, lr_means=lr_means)
+        if message:
+            print(f"  {message}", flush=True)
 
         if filter_3d_scale and step % FILTER_3D_REFRESH == 0:
             state.filter_3d = compute_filter_3d(state.model)
@@ -406,8 +415,10 @@ def main() -> None:
         "iterations": num_iters,
         "fused_kernels": fused,
         "seed": args.seed,
-        "densify_threshold": densify_threshold,
+        "strategy": args.strategy,
+        "densify_threshold": getattr(strategy, "grad_threshold", None),
         "densify_threshold_calibrated": args.calibrate_densify,
+        "mcmc_cap_max": args.cap_max if args.strategy == "mcmc" else None,
         "downscale": args.downscale,
         "filter_3d_scale": filter_3d_scale,
         "antialias": ANTIALIAS,
