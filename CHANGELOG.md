@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- NeRF-Synthetic ("Blender") scene loader (`metalsplat.data.load_blender_scene`,
+  `random_init_points`) and benchmark scripts: `examples/train_blender.py`
+  (standard protocol, all 200 test views) and `examples/evaluate_blender.py`
+  (PSNR, SSIM and LPIPS-VGG; LPIPS is in the optional `eval` dependency
+  group). Lego: 35.27 PSNR / 0.9818 SSIM / 0.0212 LPIPS in 14 minutes.
+
 ### Changed
 
 - SSIM and `SparseAdam` now run as fused Metal kernels on MPS. SSIM

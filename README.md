@@ -135,15 +135,50 @@ harmonics (see below). It defaults to `3`, the 3DGS default.
 
 The training loss (`metalsplat/losses.py`) is the standard 3DGS objective:
 `(1 - lambda) * L1 + lambda * D-SSIM`, `D-SSIM = (1 - SSIM) / 2`, with the
-paper's default `lambda = 0.2` (`LAMBDA_DSSIM` in the script). SSIM is a
-local-window statistic computed via `conv2d` -- no custom Metal kernel
-needed for it, plain torch ops already run fine on MPS here.
+paper's default `lambda = 0.2` (`LAMBDA_DSSIM` in the script). On MPS,
+SSIM runs as a fused Metal kernel (a separable Gaussian window, forward and
+backward in two passes each); `ssim(fused=False)` selects the plain-torch
+version it is tested against.
 
 The trained scene is saved to a standard 3D Gaussian Splatting `.ply` file
 at the end (`metalsplat.save_ply`, `metalsplat/export.py`) -- the de facto
 interchange format most existing 3DGS viewers (SuperSplat, the
 antimatter15/playcanvas web viewers, etc.) read directly, so a trained
 scene can be viewed and reused without this package at all.
+
+### Synthetic scenes (NeRF-Synthetic / Blender)
+
+`metalsplat/data/blender.py` loads the NeRF-Synthetic scenes (`chair`,
+`lego`, ...: `transforms_{train,val,test}.json` plus RGBA images),
+converting Blender's OpenGL camera axes to this package's OpenCV ones and
+compositing the images over a white background, the protocol every
+published number uses. There is no point cloud; `random_init_points` is
+the reference initialisation (100k points in a cube around the object).
+
+`examples/train_blender.py` trains on the 100 `train` views and scores the
+final model on all 200 `test` views; `examples/evaluate_blender.py`
+re-scores a saved `.ply` with PSNR, SSIM and LPIPS (VGG), which needs the
+optional `eval` dependency group:
+
+```bash
+uv run python examples/train_blender.py --data path/to/nerf_synthetic/lego
+uv run --group eval python examples/evaluate_blender.py \
+    --ply examples/blender_out/lego/lego.ply --data path/to/nerf_synthetic/lego
+```
+
+On lego, 30k steps at 800x800 in 14 minutes on an M-series GPU:
+
+| | PSNR | SSIM | LPIPS | Gaussians | Render |
+|---|---|---|---|---|---|
+| plain 3DGS (default) | 35.27 | 0.9818 | 0.0212 | 196k | 132 fps |
+| `--filter3d --antialias` (Mip-Splatting) | 34.93 | 0.9817 | 0.0230 | 396k | 98 fps |
+
+The published 3DGS figure for lego is 35.8. Rendering is plain 3DGS by
+default because the Mip-Splatting options cost quality at the training
+resolution, and `--antialias` produces a model that other viewers cannot
+reproduce (see the script's docstring). The views 3DGS does worst on here
+(`r_2`-`r_12`, ~25 dB) show a sharp specular highlight that degree-3 SH
+under an L1 loss does not fit.
 
 ## Architecture
 
