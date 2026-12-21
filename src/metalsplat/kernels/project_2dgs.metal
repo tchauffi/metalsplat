@@ -48,6 +48,14 @@ inline float4 surfel_rect(float3 row0, float3 row1, float3 row2, float2 m2d,
                   max(rect.z, m2d.x + s), max(rect.w, m2d.y + s));
 }
 
+// Raw-parameter mode, as in project.metal.
+inline float4 load_quat(device const float* quats, uint gid, int raw_params, thread float& q_len)
+{
+    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    q_len = length(q);
+    return raw_params ? q / max(q_len, 1e-8) : q;
+}
+
 kernel void project_2dgs_forward(
     device const float* means,        // (N,3)
     device const float* scales,       // (N,2) s_u, s_v
@@ -63,6 +71,7 @@ kernel void project_2dgs_forward(
     constant float& img_height,
     constant float& near,
     constant float& filter_size,
+    constant int& raw_params,           // 1: scales/quats are raw (see project.metal)
     device float* out_means2d,          // (N,2)
     device float* out_depths,            // (N,)
     device float* out_rects,              // (N,4) xmin, ymin, xmax, ymax
@@ -73,7 +82,9 @@ kernel void project_2dgs_forward(
 {
     float3 mean = float3(means[gid * 3 + 0], means[gid * 3 + 1], means[gid * 3 + 2]);
     float su = scales[gid * 2 + 0], sv = scales[gid * 2 + 1];
-    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    if (raw_params) { su = exp(su); sv = exp(sv); }
+    float q_len;
+    float4 q = load_quat(quats, gid, raw_params, q_len);
 
     float3x3 Rwc = mat3_from_rowmajor(rwc);
     float3x3 RwcT = transpose(Rwc);
@@ -146,6 +157,7 @@ kernel void project_2dgs_backward(
     constant float& cx,
     constant float& cy,
     constant float& near,
+    constant int& raw_params,           // as in project_2dgs_forward
     device const float* valid_in,       // (N,) from forward
     device const float* d_means2d,       // (N,2)
     device const float* d_depths,         // (N,) camera-space z of the mean
@@ -167,7 +179,9 @@ kernel void project_2dgs_backward(
     // ---- Recompute the forward pass (see project_2dgs_forward) ----
     float3 mean = float3(means[gid * 3 + 0], means[gid * 3 + 1], means[gid * 3 + 2]);
     float su = scales[gid * 2 + 0], sv = scales[gid * 2 + 1];
-    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    if (raw_params) { su = exp(su); sv = exp(sv); }
+    float q_len;
+    float4 q = load_quat(quats, gid, raw_params, q_len);
 
     float3x3 Rwc = mat3_from_rowmajor(rwc);
     float3 twc_v = float3(twc[0], twc[1], twc[2]);
@@ -215,8 +229,10 @@ kernel void project_2dgs_backward(
     float3 d_t_v = RwcT * d_tv_cam;
 
     // ---- t_u = Rq[0] * su, t_v = Rq[1] * sv, normal = flip * Rq[2] ----
-    d_scales[gid * 2 + 0] = dot(d_t_u, Rq[0]);
-    d_scales[gid * 2 + 1] = dot(d_t_v, Rq[1]);
+    // scale = exp(raw_scale): d raw = d scale * scale.
+    float s_mul_u = raw_params ? su : 1.0, s_mul_v = raw_params ? sv : 1.0;
+    d_scales[gid * 2 + 0] = dot(d_t_u, Rq[0]) * s_mul_u;
+    d_scales[gid * 2 + 1] = dot(d_t_v, Rq[1]) * s_mul_v;
 
     float3 d_normal_up = float3(d_normal[gid * 3 + 0], d_normal[gid * 3 + 1], d_normal[gid * 3 + 2]);
     float3 D_Rq0 = d_t_u * su;
@@ -224,6 +240,9 @@ kernel void project_2dgs_backward(
     float3 D_Rq2 = flip_sign * d_normal_up;
 
     float4 d_q = quat_to_rotmat_backward(q, float3x3(D_Rq0, D_Rq1, D_Rq2));
+    if (raw_params) {  // through q = raw / max(|raw|, 1e-8)
+        d_q = q_len > 1e-8 ? (d_q - q * dot(q, d_q)) / q_len : d_q / 1e-8;
+    }
     d_quats[gid * 4 + 0] = d_q.x;
     d_quats[gid * 4 + 1] = d_q.y;
     d_quats[gid * 4 + 2] = d_q.z;

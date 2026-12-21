@@ -173,3 +173,138 @@ kernel void sh_backward(
     d_dirs[gid * 3 + 1] = d_y;
     d_dirs[gid * 3 + 2] = d_z;
 }
+
+// ---------------------------------------------------------------------------
+// Fused view-dependent colour, as the renderers use it:
+//
+//     dir   = normalize(mean - camera_position)
+//     color = max(eval_sh(sh, dir) + 0.5, 0)
+//
+// in one launch each way, instead of ~10 PyTorch ops and their autograd
+// nodes. The backward computes the 16 basis values once per gaussian (not
+// once per channel), writes each coefficient's RGB gradient as one
+// contiguous triple, and folds the direction gradient through the
+// normalisation straight into d_means.
+
+// SH basis up to `active_degree`, and its Jacobian with respect to the
+// direction. Bands above the active degree (or past num_coeffs) stay zero.
+inline void sh_basis(float3 d, int active_degree, int num_coeffs,
+                     thread float* b, thread float3* db, bool want_jacobian)
+{
+    float x = d.x, y = d.y, z = d.z;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, yz = y * z, xz = x * z;
+    for (int k = 0; k < 16; k++) { b[k] = 0.0; db[k] = float3(0.0); }
+    b[0] = SH_C0;
+    if (active_degree >= 1 && num_coeffs > 1) {
+        b[1] = -SH_C1 * y; b[2] = SH_C1 * z; b[3] = -SH_C1 * x;
+        if (want_jacobian) {
+            db[1] = float3(0.0, -SH_C1, 0.0);
+            db[2] = float3(0.0, 0.0, SH_C1);
+            db[3] = float3(-SH_C1, 0.0, 0.0);
+        }
+    }
+    if (active_degree >= 2 && num_coeffs > 4) {
+        b[4] = SH_C2_0 * xy;
+        b[5] = SH_C2_1 * yz;
+        b[6] = SH_C2_2 * (2.0 * zz - xx - yy);
+        b[7] = SH_C2_3 * xz;
+        b[8] = SH_C2_4 * (xx - yy);
+        if (want_jacobian) {
+            db[4] = SH_C2_0 * float3(y, x, 0.0);
+            db[5] = SH_C2_1 * float3(0.0, z, y);
+            db[6] = SH_C2_2 * float3(-2.0 * x, -2.0 * y, 4.0 * z);
+            db[7] = SH_C2_3 * float3(z, 0.0, x);
+            db[8] = SH_C2_4 * float3(2.0 * x, -2.0 * y, 0.0);
+        }
+    }
+    if (active_degree >= 3 && num_coeffs > 9) {
+        b[9] = SH_C3_0 * y * (3.0 * xx - yy);
+        b[10] = SH_C3_1 * xy * z;
+        b[11] = SH_C3_2 * y * (4.0 * zz - xx - yy);
+        b[12] = SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
+        b[13] = SH_C3_4 * x * (4.0 * zz - xx - yy);
+        b[14] = SH_C3_5 * z * (xx - yy);
+        b[15] = SH_C3_6 * x * (xx - 3.0 * yy);
+        if (want_jacobian) {
+            db[9] = SH_C3_0 * float3(6.0 * xy, 3.0 * xx - 3.0 * yy, 0.0);
+            db[10] = SH_C3_1 * float3(yz, xz, xy);
+            db[11] = SH_C3_2 * float3(-2.0 * xy, 4.0 * zz - xx - 3.0 * yy, 8.0 * yz);
+            db[12] = SH_C3_3 * float3(-6.0 * xz, -6.0 * yz, 6.0 * zz - 3.0 * xx - 3.0 * yy);
+            db[13] = SH_C3_4 * float3(4.0 * zz - 3.0 * xx - yy, -2.0 * xy, 8.0 * xz);
+            db[14] = SH_C3_5 * float3(2.0 * xz, -2.0 * yz, xx - yy);
+            db[15] = SH_C3_6 * float3(3.0 * xx - 3.0 * yy, -6.0 * xy, 0.0);
+        }
+    }
+}
+
+// normalize() as torch.nn.functional.normalize does it: v / max(|v|, 1e-12).
+inline float3 view_dir(device const float* means, uint gid, float3 cam, thread float& inv_len)
+{
+    float3 v = float3(means[gid * 3 + 0], means[gid * 3 + 1], means[gid * 3 + 2]) - cam;
+    inv_len = 1.0 / max(length(v), 1e-12);
+    return v * inv_len;
+}
+
+kernel void sh_colors_forward(
+    device const float* sh,            // (N, num_coeffs, 3)
+    device const float* means,          // (N, 3)
+    device const float* cam,             // (3,) camera position
+    constant int& active_degree,
+    constant int& num_coeffs,
+    device float* out_color,             // (N, 3), clamped at 0
+    uint gid [[thread_position_in_grid]])
+{
+    float inv_len;
+    float3 d = view_dir(means, gid, float3(cam[0], cam[1], cam[2]), inv_len);
+    float b[16]; float3 db[16];
+    sh_basis(d, active_degree, num_coeffs, b, db, false);
+    device const packed_float3* c = (device const packed_float3*)(sh + gid * num_coeffs * 3);
+    int k_end = min(num_coeffs, 16);
+    float3 color = float3(0.5);
+    for (int k = 0; k < k_end; k++) color += b[k] * float3(c[k]);
+    color = max(color, 0.0);
+    out_color[gid * 3 + 0] = color.x;
+    out_color[gid * 3 + 1] = color.y;
+    out_color[gid * 3 + 2] = color.z;
+}
+
+kernel void sh_colors_backward(
+    device const float* sh,            // (N, num_coeffs, 3)
+    device const float* means,          // (N, 3)
+    device const float* d_color,         // (N, 3)
+    device const float* cam,             // (3,) camera position
+    constant int& active_degree,
+    constant int& num_coeffs,
+    device float* d_sh,                   // (N, num_coeffs, 3), every entry written
+    device float* d_means,                 // (N, 3), written (not accumulated)
+    uint gid [[thread_position_in_grid]])
+{
+    float inv_len;
+    float3 d = view_dir(means, gid, float3(cam[0], cam[1], cam[2]), inv_len);
+    float b[16]; float3 db[16];
+    sh_basis(d, active_degree, num_coeffs, b, db, true);
+    device const packed_float3* c = (device const packed_float3*)(sh + gid * num_coeffs * 3);
+    device packed_float3* d_c = (device packed_float3*)(d_sh + gid * num_coeffs * 3);
+    int k_end = min(num_coeffs, 16);
+
+    // The clamp passes gradient only where the unclamped colour is > 0
+    // (as clamp_min's backward does), so recompute it.
+    float3 raw = float3(0.5);
+    for (int k = 0; k < k_end; k++) raw += b[k] * float3(c[k]);
+    float3 g = float3(d_color[gid * 3 + 0], d_color[gid * 3 + 1], d_color[gid * 3 + 2]);
+    g = select(float3(0.0), g, raw > 0.0);
+
+    float3 d_dir = float3(0.0);
+    for (int k = 0; k < k_end; k++) {
+        d_c[k] = packed_float3(b[k] * g);
+        d_dir += dot(float3(c[k]), g) * db[k];
+    }
+    for (int k = k_end; k < num_coeffs; k++) d_c[k] = packed_float3(0.0);
+
+    // Through dir = v / |v|: (I - dir dir^T) d_dir / |v|.
+    float3 dv = (d_dir - d * dot(d, d_dir)) * inv_len;
+    d_means[gid * 3 + 0] = dv.x;
+    d_means[gid * 3 + 1] = dv.y;
+    d_means[gid * 3 + 2] = dv.z;
+}

@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lego run trains 2.2x faster (42.8 -> 19.8 min) at the same test quality.
   `ssim(fused=False)`, `gaussian_splatting_loss(fused_ssim=False)` and
   `SparseAdam(fused=False)` select the previous PyTorch implementations.
+- The renderers colour gaussians and activate their scales and
+  quaternions inside the Metal kernels. `metalsplat.ops.sh.sh_colors`
+  computes `max(eval_sh(sh, normalize(means - camera)) + 0.5, 0)` in one
+  kernel each way (it replaces ~10 PyTorch ops, and its backward writes
+  coalesced gradients instead of three strided passes), and the
+  projection kernels take `raw_scales`/`raw_quats` directly
+  (`project_raw_gaussians`, `project_gaussians_2dgs(raw_params=True)`).
+  Lego, 245k gaussians, 800x800: SH colour forward+backward 4.8 -> 2.2
+  ms, a training step 33.6 -> 29.4 ms. 2DGS render forward+backward
+  55.4 -> 50.9 ms.
 
 ### Fixed
 
