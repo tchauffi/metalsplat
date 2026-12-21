@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group). Plain 3DGS rendering and a fixed densification threshold by
   default: 33.06 PSNR / 0.9687 SSIM / 0.0382 LPIPS averaged over the 8
   scenes, against 33.31 PSNR for the 3DGS paper.
+- `examples/profile_step.py`: times every stage of a training step on a
+  trained model (forward and backward per pipeline stage, optimizer,
+  strategy), against the un-instrumented step, with tile-list counters.
 - `metalsplat.strategy`: densification as swappable strategies.
   `DefaultStrategy` is the existing 3DGS adaptive density control (split,
   clone, prune, opacity reset); `MCMCStrategy` is 3DGS-MCMC (fixed budget,
@@ -43,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tile once all its pixels have saturated. Lego, 245k gaussians,
   800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
   training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
+- `MCMCStrategy`'s position noise runs as one fused Metal kernel on MPS
+  (`metalsplat.strategy.perturb_positions`), drawing its own normals from
+  a seed taken from torch's generator: 7.4 -> 0.09 ms per step at 245k
+  gaussians, a 16% faster MCMC step (lego, 800x800). Same distribution,
+  different random stream from `torch.randn`. CPU keeps the PyTorch path.
 
 ### Fixed
 
