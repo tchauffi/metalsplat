@@ -22,7 +22,8 @@ A training loop calls three hooks per step:
     state.record_visibility(visible)
     strategy.step(state, step, lr_means=current_means_lr)
 
-and passes `state.grad_accum` to the renderer only when
+with `state.optimizer.step(strategy.optimizer_mask(visible))` in place of
+`step(visible)`, and passes `state.grad_accum` to the renderer only when
 `strategy.needs_grad_accum` is true. Strategies work on a
 `metalsplat.training.GaussianTrainingState`, which carries the optimizer's
 moments and the per-gaussian accumulators along when the model is
@@ -53,6 +54,11 @@ class Strategy:
     def regularization(self, model: SplatModel) -> torch.Tensor | float:
         """Extra loss term for this step, added before backward()."""
         return 0.0
+
+    def optimizer_mask(self, visible: torch.Tensor) -> torch.Tensor:
+        """The gaussians the (sparse) optimizer should update this step.
+        Default: the visible ones, as in the reference 3DGS."""
+        return visible
 
     def step(
         self, state: GaussianTrainingState, step: int, lr_means: float
@@ -215,6 +221,16 @@ class MCMCStrategy(Strategy):
     which pushes unneeded gaussians towards transparency so relocation can
     reuse them.
 
+    Every gaussian is updated every step (`optimizer_mask`), as the
+    reference's plain Adam does, not just the visible ones. MCMC depends
+    on it: the regularisation is what drives unneeded
+    gaussians below `min_opacity` so they get relocated, and the noise
+    pushes near-transparent gaussians around. With visible-only updates, a
+    gaussian the noise pushes out of every camera's view never sees the
+    regularisation again, so it is never relocated and keeps drifting.
+    The first 8-scene run, sparse, left 42% of mic's budget (94k
+    gaussians) beyond the scene, up to 23 km from the object.
+
     Defaults are the reference implementation's. `noise_lr` multiplies
     the means' learning rate, so it should be rescaled if that rate
     differs from the reference's 1.6e-4 x scene extent.
@@ -229,6 +245,9 @@ class MCMCStrategy(Strategy):
     noise_lr: float = 5e5
     opacity_reg: float = 0.01
     scale_reg: float = 0.01
+
+    def optimizer_mask(self, visible: torch.Tensor) -> torch.Tensor:
+        return torch.ones_like(visible)
 
     def regularization(self, model: SplatModel) -> torch.Tensor | float:
         reg = 0.0
@@ -288,8 +307,9 @@ class MCMCStrategy(Strategy):
         self._share(model, sampled, counts[sampled])
         for name, value in model.raw_rows().items():
             getattr(model, name).data[dead_idx] = value[sampled]
+        # As the reference: the drawn sources restart their moments, the
+        # overwritten dead rows keep theirs.
         _zero_moments(state, sampled)
-        _zero_moments(state, dead_idx)
         return n_dead
 
     @torch.no_grad()

@@ -119,7 +119,6 @@ def test_relocate_moves_dead_gaussians_onto_live_ones():
     for dead in (1, 3):
         # A relocated gaussian sits exactly on one of the live ones.
         assert bool((model.means[dead] == live_means).all(dim=1).any())
-        assert torch.count_nonzero(_moments(state, model.means)[dead]) == 0
 
 
 def test_relocate_conserves_opacity_of_shared_gaussians():
@@ -228,3 +227,11 @@ def test_base_strategy_changes_nothing():
     assert strategy.step(state, 500, lr_means=1e-3) is None
     assert state.model is model
     assert not strategy.needs_grad_accum
+
+
+def test_mcmc_updates_every_gaussian_by_default():
+    visible = torch.tensor([True, False, False])
+    assert bool(MCMCStrategy().optimizer_mask(visible).all())
+    assert torch.equal(
+        DefaultStrategy(split_scale=1.0).optimizer_mask(visible), visible
+    )

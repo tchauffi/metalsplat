@@ -343,7 +343,7 @@ def main() -> None:
         ) + strategy.regularization(state.model)
         loss.backward()
         visible = aux.valid > 0.5
-        state.optimizer.step(visible)
+        state.optimizer.step(strategy.optimizer_mask(visible))
         state.record_visibility(visible)
 
         if step % 500 == 0 or step == 1:
