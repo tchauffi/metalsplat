@@ -16,6 +16,7 @@ examples/*.ply
 examples/video_frames/
 examples/video_frames_2dgs/
 examples/*.mp4
+examples/blender_out/
 
 # macOS
 .DS_Store
