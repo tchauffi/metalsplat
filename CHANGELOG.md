@@ -38,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lego run trains 2.2x faster (42.8 -> 19.8 min) at the same test quality.
   `ssim(fused=False)`, `gaussian_splatting_loss(fused_ssim=False)` and
   `SparseAdam(fused=False)` select the previous PyTorch implementations.
+- Faster rasterizer backward and forward, for 3DGS and 2DGS, with the
+  same output. The backward skips the SIMD-group reductions and atomics
+  for a gaussian none of the group's pixels composited, and starts each
+  tile at its deepest last contributor rather than at the end of its
+  list. The forward stages gaussians through threadgroup memory and stops
+  a tile once all its pixels have saturated. Lego, 245k gaussians,
+  800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
+  training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
 - `MCMCStrategy`'s position noise runs as one fused Metal kernel on MPS
   (`metalsplat.strategy.perturb_positions`), drawing its own normals from
   a seed taken from torch's generator: 7.4 -> 0.09 ms per step at 245k
