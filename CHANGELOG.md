@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lego run trains 2.2x faster (42.8 -> 19.8 min) at the same test quality.
   `ssim(fused=False)`, `gaussian_splatting_loss(fused_ssim=False)` and
   `SparseAdam(fused=False)` select the previous PyTorch implementations.
+- `MCMCStrategy`'s position noise runs as one fused Metal kernel on MPS
+  (`metalsplat.strategy.perturb_positions`), drawing its own normals from
+  a seed taken from torch's generator: 7.4 -> 0.09 ms per step at 245k
+  gaussians, a 16% faster MCMC step (lego, 800x800). Same distribution,
+  different random stream from `torch.randn`. CPU keeps the PyTorch path.
 
 ### Fixed
 
