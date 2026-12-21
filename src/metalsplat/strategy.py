@@ -212,8 +212,8 @@ class MCMCStrategy(Strategy):
     pruned, and opacities are never reset.
 
     Every step, positions get noise shaped by each gaussian's own
-    covariance and gated to the near-transparent ones (opacity below
-    ~0.005 gets the full amount, above ~0.05 essentially none), scaled by
+    covariance and gated to the near-transparent ones (the gate is 0.62 at
+    opacity 0, 0.5 at 0.005 and 0.011 at 0.05), scaled by
     the means' learning rate x `noise_lr`. That is the "MCMC" part: dead
     gaussians wander until the loss gives them a reason to stay.
 
@@ -343,17 +343,60 @@ class MCMCStrategy(Strategy):
         """Covariance-shaped position noise on near-transparent gaussians."""
         if not self.noise_lr:
             return
-        rot = quat_to_rotmat(model.quats.detach())  # (N, 3, 3)
-        scales = model.scales.detach()
-        if scales.shape[1] == 2:  # 2DGS: no extent along the normal
-            scales = torch.cat([scales, torch.zeros_like(scales[:, :1])], dim=1)
-        covars = rot @ torch.diag_embed(scales**2) @ rot.transpose(1, 2)
-        # 1 / (1 + exp(-k (x - x0))) on x = 1 - opacity, k = 100, x0 = 0.995.
-        gate = torch.sigmoid(100.0 * ((1.0 - model.opacities.detach()) - 0.995))
-        noise = (
-            torch.randn_like(model.means) * gate[:, None] * (lr_means * self.noise_lr)
-        )
-        model.means.data += torch.einsum("nij,nj->ni", covars, noise)
+        perturb_positions(model, lr_means * self.noise_lr)
+
+
+@torch.no_grad()
+def perturb_positions(
+    model: SplatModel, scaler: float, noise: torch.Tensor | None = None
+) -> None:
+    """Moves every mean by `R diag(s^2) R^T (noise x gate x scaler)`, in place.
+
+    `gate = sigmoid(100 ((1 - opacity) - 0.995))` keeps the move to the
+    near-transparent gaussians. `noise` defaults to fresh standard normals.
+    On MPS this is one fused kernel (kernels/mcmc.metal) drawing its own
+    normals from a per-call seed taken from torch's CPU generator, so
+    `torch.manual_seed` still makes runs repeatable; elsewhere, or when the
+    model's tensors are not contiguous, the PyTorch formula below.
+    """
+    means = model.means
+    if means.device.type == "mps" and all(
+        t.is_contiguous()
+        for t in (means, model.raw_quats, model.raw_scales, model.raw_opacities)
+    ):
+        from metalsplat.kernels import load as load_kernel
+
+        n = means.shape[0]
+        if n == 0:
+            return
+        seed0, seed1 = (int(v) for v in torch.randint(0, 2**31, (2,)))
+        noise_in = means if noise is None else noise.to(means).contiguous()
+        load_kernel("mcmc").mcmc_perturb_positions(
+            means.data, model.raw_quats.data, model.raw_scales.data,
+            model.raw_opacities.data, noise_in, noise is not None, n,
+            model.raw_scales.shape[1], seed0, seed1, float(scaler),
+            threads=n,
+        )  # fmt: skip
+        return
+    perturb_positions_torch(model, scaler, noise)
+
+
+@torch.no_grad()
+def perturb_positions_torch(
+    model: SplatModel, scaler: float, noise: torch.Tensor | None = None
+) -> None:
+    """The PyTorch formula `perturb_positions` fuses; the reference for its tests."""
+    rot = quat_to_rotmat(model.quats.detach())  # (N, 3, 3)
+    scales = model.scales.detach()
+    if scales.shape[1] == 2:  # 2DGS: no extent along the normal
+        scales = torch.cat([scales, torch.zeros_like(scales[:, :1])], dim=1)
+    covars = rot @ torch.diag_embed(scales**2) @ rot.transpose(1, 2)
+    # 1 / (1 + exp(-k (x - x0))) on x = 1 - opacity, k = 100, x0 = 0.995.
+    gate = torch.sigmoid(100.0 * ((1.0 - model.opacities.detach()) - 0.995))
+    if noise is None:
+        noise = torch.randn_like(model.means)
+    noise = noise * gate[:, None] * scaler
+    model.means.data += torch.einsum("nij,nj->ni", covars, noise)
 
 
 def mcmc_noise_lr_for(means_lr: float, scene_extent: float) -> float:
@@ -371,5 +414,6 @@ __all__ = [
     "MCMCStrategy",
     "Strategy",
     "mcmc_noise_lr_for",
+    "perturb_positions",
     "relocation_opacity_and_scale",
 ]

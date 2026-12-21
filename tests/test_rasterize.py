@@ -400,3 +400,63 @@ def test_opaque_gaussian_is_not_cut_at_a_tile_border():
     assert ref[8, 16, 0] > 0.0
     assert got[8, 16, 0] == pytest.approx(ref[8, 16, 0].item(), rel=1e-4)
     assert torch.allclose(got, ref, atol=1e-5)
+
+
+@pytest.mark.parametrize("tile_size", [8, 16])
+def test_tiles_that_saturate_early_on_an_uneven_image(tile_size):
+    """A 40x27 image, which neither tile size divides, under a scene where
+    the left half saturates within its first few gaussians while each tile
+    list is longer than a batch, and the right half never saturates.
+
+    That covers the forward's tile-wide early exit (it must fire on the
+    left, never on the right), its out-of-image threads (counted as done,
+    so the bottom and right edge tiles can still exit) and the backward
+    starting at the tile's deepest last contributor.
+    """
+    w, h = 40, 27
+    g = torch.Generator().manual_seed(1)
+    # 300 near, nearly opaque, wide gaussians over the left half...
+    n_front, n_back = 300, 400
+    front = torch.rand(n_front, 2, generator=g) * torch.tensor([18.0, 27.0])
+    # ...and 400 faint ones behind, over the whole image.
+    back = torch.rand(n_back, 2, generator=g) * torch.tensor([40.0, 27.0])
+    means2d = torch.cat([front, back])
+    depths = torch.cat(
+        [torch.rand(n_front, generator=g) + 1.0, torch.rand(n_back, generator=g) + 3.0]
+    )
+    raw = torch.cat([torch.full((n_front,), 12.0), torch.full((n_back,), 6.0)])
+    conics = torch.stack([1.0 / raw, torch.zeros(raw.shape[0]), 1.0 / raw], dim=-1)
+    opacities = torch.cat(
+        [torch.full((n_front,), 0.9), torch.rand(n_back, generator=g) * 0.02 + 0.005]
+    )
+    colors = torch.rand(n_front + n_back, 3, generator=g)
+    radii = torch.full((n_front + n_back,), 12.0)
+    valid = torch.ones(n_front + n_back)
+
+    ref_inputs = [
+        t.clone().requires_grad_() for t in (means2d, conics, opacities, colors)
+    ]
+    ref = rasterize_gaussians_ref(
+        ref_inputs[0], depths, ref_inputs[1], ref_inputs[2], ref_inputs[3], valid, w, h
+    )
+    grad_out = torch.rand(*ref.shape, generator=g)
+    (ref * grad_out).sum().backward()
+
+    inputs = [
+        t.to("mps").requires_grad_() for t in (means2d, conics, opacities, colors)
+    ]
+    image, _, final_T = rasterize_gaussians(
+        inputs[0], depths.to("mps"), inputs[1], inputs[2], inputs[3],
+        radii.to("mps"), valid.to("mps"), w, h, tile_size=tile_size, return_aux=True,
+    )  # fmt: skip
+    (image * grad_out.to("mps")).sum().backward()
+    torch.mps.synchronize()
+
+    # The scene does what the test needs: left saturated, right not.
+    assert final_T[:, :12].max().item() < 1e-3
+    assert final_T[:, 30:].min().item() > 0.5
+    assert torch.allclose(image.cpu(), ref, atol=1e-4)
+    for name, got, want in zip(
+        ("means2d", "conics", "opacities", "colors"), inputs, ref_inputs
+    ):
+        assert torch.allclose(got.grad.cpu(), want.grad, atol=2e-3, rtol=2e-2), name

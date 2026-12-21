@@ -235,3 +235,81 @@ def test_mcmc_updates_every_gaussian_by_default():
     assert torch.equal(
         DefaultStrategy(split_scale=1.0).optimizer_mask(visible), visible
     )
+
+
+# --- fused MCMC noise kernel -----------------------------------------------
+
+mps = pytest.mark.skipif(
+    not torch.backends.mps.is_available(), reason="MPS not available"
+)
+
+
+def _noise_model(model_cls, n=4096, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    axes = 2 if model_cls is Gaussian2DModel else 3
+    model = model_cls(
+        torch.randn(n, 3, generator=g),
+        scales=torch.rand(n, axes, generator=g) * 0.2 + 0.01,
+        quats=torch.randn(n, 4, generator=g),
+        # Spans the gate: ~1 below opacity 0.005, ~0 above ~0.05.
+        opacities=torch.rand(n, generator=g) * 0.06 + 1e-4,
+    )
+    # Unnormalised quaternions, as training leaves them.
+    model.raw_quats.data *= torch.rand(n, 1, generator=g) * 3 + 0.2
+    return model
+
+
+@mps
+@pytest.mark.parametrize("model_cls", [GaussianModel, Gaussian2DModel])
+def test_fused_noise_matches_the_pytorch_formula(model_cls):
+    from metalsplat.strategy import perturb_positions, perturb_positions_torch
+
+    cpu = _noise_model(model_cls)
+    gpu = _noise_model(model_cls).to("mps")
+    noise = torch.randn(cpu.num_points, 3, generator=torch.Generator().manual_seed(1))
+    before = cpu.means.detach().clone()
+
+    perturb_positions_torch(cpu, 2.5, noise)
+    perturb_positions(gpu, 2.5, noise.to("mps"))
+
+    moved_cpu = cpu.means.detach() - before
+    moved_gpu = gpu.means.detach().cpu() - before
+    assert moved_cpu.abs().max() > 1e-3  # the test exercises real moves
+    torch.testing.assert_close(moved_gpu, moved_cpu, rtol=1e-4, atol=1e-6)
+
+
+@mps
+def test_fused_noise_has_the_right_distribution():
+    from metalsplat.strategy import perturb_positions
+
+    n, s = 200_000, torch.tensor([0.5, 1.0, 2.0])
+    model = GaussianModel(
+        torch.zeros(n, 3),
+        scales=s.expand(n, 3).clone(),
+        opacities=torch.full((n,), 1e-4),
+    ).to("mps")
+    # The gate peaks at sigmoid(0.5) ~= 0.62, at opacity 0.
+    gate = torch.sigmoid(torch.tensor(100.0 * ((1.0 - 1e-4) - 0.995)))
+    torch.manual_seed(0)
+    perturb_positions(model, 0.1)
+    d = model.means.detach().cpu()
+    # Identity rotation: displacement = s^2 x gate x 0.1 x N(0, 1), per axis.
+    expected_std = s**2 * gate * 0.1
+    torch.testing.assert_close(d.std(dim=0), expected_std, rtol=0.01, atol=0)
+    assert bool((d.mean(dim=0).abs() < 4 * expected_std / n**0.5).all())
+    corr = torch.corrcoef(d.T)
+    assert bool((corr - torch.eye(3)).abs().max() < 0.01)  # independent axes
+
+
+@mps
+def test_fused_noise_follows_torch_manual_seed():
+    from metalsplat.strategy import perturb_positions
+
+    def run(seed):
+        model = _noise_model(GaussianModel).to("mps")
+        torch.manual_seed(seed)
+        perturb_positions(model, 1.0)
+        return model.means.detach().cpu()
+
+    assert torch.equal(run(3), run(3))
+    assert not torch.equal(run(3), run(4))
