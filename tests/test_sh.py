@@ -232,3 +232,43 @@ def test_colors_from_view_clamped_at_zero():
 
     assert (colors == 0).all()
     assert (model.raw_sh.grad == 0).all()
+
+
+def _colors_ref(sh_coeffs, means, cam, active_degree):
+    """The unfused composition the renderers used: normalize, eval, clamp."""
+    dirs = torch.nn.functional.normalize(means - cam, dim=-1)
+    return (eval_sh_ref(sh_coeffs, dirs, active_degree) + 0.5).clamp_min(0.0)
+
+
+@pytest.mark.parametrize(
+    "stored,active", [(0, 0), (1, 1), (2, 1), (3, 0), (3, 2), (3, 3)]
+)
+def test_sh_colors_matches_the_unfused_composition(stored, active):
+    from metalsplat.ops.sh import sh_colors
+
+    g = torch.Generator().manual_seed(stored * 4 + active)
+    n = 3000
+    # Large enough coefficients that a good share of channels clamp at 0.
+    sh = torch.randn(n, (stored + 1) ** 2, 3, generator=g) * 2.0
+    means = torch.randn(n, 3, generator=g) * 2.0
+    cam = torch.tensor([0.3, -4.0, 1.5])
+    up = torch.randn(n, 3, generator=g)
+
+    ref_in = [sh.clone().requires_grad_(), means.clone().requires_grad_()]
+    ref = _colors_ref(ref_in[0], ref_in[1], cam, active)
+    (ref * up).sum().backward()
+    assert (ref == 0).float().mean() > 0.05  # the clamp is exercised
+
+    mps_in = [sh.to("mps").requires_grad_(), means.to("mps").requires_grad_()]
+    out = sh_colors(mps_in[0], mps_in[1], cam.to("mps"), active)
+    (out * up.to("mps")).sum().backward()
+
+    torch.testing.assert_close(out.detach().cpu(), ref.detach(), rtol=1e-5, atol=1e-5)
+    d_sh = mps_in[0].grad.cpu()
+    torch.testing.assert_close(d_sh, ref_in[0].grad, rtol=1e-5, atol=1e-5)
+    # Inactive bands get exactly zero, not merely small, gradient.
+    assert (d_sh[:, (active + 1) ** 2 :] == 0).all()
+    # At degree 0 the colour ignores the direction: the reference gives the
+    # means no gradient at all, the kernel zeros.
+    want = ref_in[1].grad if ref_in[1].grad is not None else torch.zeros_like(means)
+    torch.testing.assert_close(mps_in[1].grad.cpu(), want, rtol=1e-4, atol=1e-5)

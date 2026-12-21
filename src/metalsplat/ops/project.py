@@ -29,6 +29,7 @@ class ProjectGaussians(torch.autograd.Function):
         img_height: int,
         near: float = 0.2,
         eps2d: float = 0.3,
+        raw_params: bool = False,
     ):
         n = means.shape[0]
         device = means.device
@@ -61,6 +62,7 @@ class ProjectGaussians(torch.autograd.Function):
                 float(img_height),
                 float(near),
                 float(eps2d),
+                int(raw_params),
                 means2d,
                 depths,
                 conics,
@@ -74,6 +76,7 @@ class ProjectGaussians(torch.autograd.Function):
         ctx.fx, ctx.fy, ctx.cx, ctx.cy = fx, fy, cx, cy
         ctx.img_width, ctx.img_height = img_width, img_height
         ctx.near, ctx.eps2d = near, eps2d
+        ctx.raw_params = raw_params
         ctx.n = n
         # Integer radii and a 0/1 flag: structural, never differentiated.
         ctx.mark_non_differentiable(radii, valid)
@@ -93,9 +96,10 @@ class ProjectGaussians(torch.autograd.Function):
         n = ctx.n
         device = means.device
 
-        d_means = torch.zeros(n, 3, device=device, dtype=torch.float32)
-        d_scales = torch.zeros(n, 3, device=device, dtype=torch.float32)
-        d_quats = torch.zeros(n, 4, device=device, dtype=torch.float32)
+        # The kernel writes every entry (zeros for culled gaussians).
+        d_means = torch.empty(n, 3, device=device, dtype=torch.float32)
+        d_scales = torch.empty(n, 3, device=device, dtype=torch.float32)
+        d_quats = torch.empty(n, 4, device=device, dtype=torch.float32)
 
         if n > 0:
             lib = load_kernel("project")
@@ -113,6 +117,7 @@ class ProjectGaussians(torch.autograd.Function):
                 float(ctx.img_height),
                 float(ctx.near),
                 float(ctx.eps2d),
+                int(ctx.raw_params),
                 valid,
                 grad_means2d.contiguous(),
                 grad_conics.contiguous(),
@@ -127,6 +132,7 @@ class ProjectGaussians(torch.autograd.Function):
             d_means,
             d_scales,
             d_quats,
+            None,
             None,
             None,
             None,
@@ -183,3 +189,37 @@ def project_gaussians(
         near,
         eps2d,
     )
+
+
+def project_raw_gaussians(
+    means: torch.Tensor,
+    raw_scales: torch.Tensor,
+    raw_quats: torch.Tensor,
+    R_wc: torch.Tensor,
+    t_wc: torch.Tensor,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    img_width: int,
+    img_height: int,
+    near: float = 0.2,
+    eps2d: float = 0.3,
+):
+    """`project_gaussians` on a SplatModel's raw parameters: the kernels
+    apply scale = exp(raw_scales) and quat = normalize(raw_quats) (as
+    SplatModel.scales/.quats do) themselves, and gradients come back for
+    the raw tensors. Same outputs as projecting the activated ones.
+    """
+    device = means.device
+    n = means.shape[0]
+    require_mps("means", device)
+    check_float32("means", means, (n, 3), device)
+    check_float32("raw_scales", raw_scales, (n, 3), device)
+    check_float32("raw_quats", raw_quats, (n, 4), device)
+    check_shape("R_wc", R_wc, (3, 3))
+    check_shape("t_wc", t_wc, (3,))
+    return ProjectGaussians.apply(
+        means, raw_scales, raw_quats, R_wc, t_wc, fx, fy, cx, cy,
+        img_width, img_height, near, eps2d, True,
+    )  # fmt: skip
