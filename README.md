@@ -188,14 +188,12 @@ ablations on these scenes:
   from getting thinner than ~0.45 px, which cost 0.95 dB on lego at
   800x800 (2.4 dB at 400x400). Its anti-aliasing opacity compensation
   depends on the view and cannot be stored in a `.ply`, so other viewers
-  (Blender add-ons included) render such a model washed out. Both stay
-  available as `--filter3d` and `--antialias`.
+  (Blender add-ons included) render such a model washed out.
 - **A fixed densification threshold** (1.5e-6). Calibrating it from the
   first densify round, as the garden script does, put it anywhere from
   4.7e-7 to 5.4e-6 across these scenes: ficus and mic stalled at 13k-39k
   gaussians (1.3-1.4 dB short), hotdog and ship grew past 600k and trained
-  for 35 minutes. `--calibrate-densify` restores it; with it the mean was
-  32.81.
+  for 35 minutes. With it the mean was 32.81.
 
 The views 3DGS does worst on in lego (`r_2`-`r_12`, ~25 dB) show a sharp
 specular highlight that degree-3 SH under an L1 loss does not fit.

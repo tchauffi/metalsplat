@@ -40,8 +40,6 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="error maps + json")
     parser.add_argument("--split", default="test")
     parser.add_argument("--downscale", type=float, default=None)
-    parser.add_argument("--antialias", action=argparse.BooleanOptionalAction)
-    parser.add_argument("--eps2d", type=float, default=None)
     args = parser.parse_args()
 
     # Render exactly as the model was trained: train_blender.py records its
@@ -54,12 +52,9 @@ def main() -> None:
     downscale = args.downscale
     if downscale is None:
         downscale = trained.get("downscale", 1.0)
-    antialias = args.antialias
-    if antialias is None:
-        antialias = trained.get("antialias", False)
-    eps2d = args.eps2d
-    if eps2d is None:
-        eps2d = trained.get("eps2d", 0.3)
+    # Models from before these became fixed recorded their own; render as trained.
+    antialias = trained.get("antialias", False)
+    eps2d = trained.get("eps2d", 0.3)
     print(f"rendering at downscale {downscale}, antialias {antialias}, eps2d {eps2d}")
 
     import lpips  # optional dependency, see the module docstring
