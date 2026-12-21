@@ -125,9 +125,22 @@ def gaussian_splatting_loss(
     fused_ssim: bool = True,
 ) -> torch.Tensor:
     """pred, target: (H, W, C) in [0, 1]. The standard 3DGS training loss."""
-    l1 = (pred - target).abs().mean()
-    d_ssim = (1.0 - ssim(pred, target, fused=fused_ssim)) / 2.0
-    return (1.0 - lambda_dssim) * l1 + lambda_dssim * d_ssim
+    if (
+        fused_ssim
+        and pred.device.type == "mps"
+        and pred.dtype == torch.float32
+        and target.dtype == torch.float32
+        and pred.dim() == 3
+        and not target.requires_grad
+    ):
+        # Both terms from one tiled kernel each way (metalsplat.ops.ssim).
+        from metalsplat.ops.ssim import fused_ssim_and_l1
+
+        s, l1 = fused_ssim_and_l1(pred, target)
+    else:
+        l1 = (pred - target).abs().mean()
+        s = ssim(pred, target, fused=fused_ssim)
+    return (1.0 - lambda_dssim) * l1 + lambda_dssim * (1.0 - s) / 2.0
 
 
 def distortion_loss(distortion_map: torch.Tensor) -> torch.Tensor:
