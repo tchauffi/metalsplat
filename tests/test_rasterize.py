@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -460,3 +462,54 @@ def test_tiles_that_saturate_early_on_an_uneven_image(tile_size):
         ("means2d", "conics", "opacities", "colors"), inputs, ref_inputs
     ):
         assert torch.allclose(got.grad.cpu(), want.grad, atol=2e-3, rtol=2e-2), name
+
+
+def _brute_force_counts(means2d, depths, conics, opacities, valid, mask, w, h):
+    """Per pixel, front to back: count the gaussians composited (alpha >=
+    1/255, before the transmittance would fall below 1e-4)."""
+    counts = torch.zeros(means2d.shape[0], dtype=torch.int64)
+    order = torch.argsort(depths)
+    for py in range(h):
+        for px in range(w):
+            if mask[py, px] == 0:
+                continue
+            T = 1.0
+            for g in order.tolist():
+                if valid[g] < 0.5:
+                    continue
+                dx = px + 0.5 - means2d[g, 0].item()
+                dy = py + 0.5 - means2d[g, 1].item()
+                a, b, c = conics[g].tolist()
+                power = -0.5 * (a * dx * dx + 2 * b * dx * dy + c * dy * dy)
+                if power > 0:
+                    continue
+                alpha = min(0.99, opacities[g].item() * math.exp(power))
+                if alpha < 1.0 / 255.0:
+                    continue
+                if T * (1.0 - alpha) < 1e-4:
+                    break
+                counts[g] += 1
+                T *= 1.0 - alpha
+    return counts
+
+
+def test_count_contributions_matches_brute_force():
+    from metalsplat.ops.rasterize import count_contributions
+
+    n, w, h = 60, 37, 29  # not tile multiples
+    means2d, depths, conics, opacities, _, radii, valid = _random_scene(n)
+    means2d = means2d * torch.tensor([w / W, h / H])
+    opacities = opacities.clone()
+    opacities[::3] = 0.99  # some pixels saturate before the end of the list
+    valid = valid.clone()
+    valid[5] = 0.0
+    g = torch.Generator().manual_seed(4)
+    mask = (torch.rand(h, w, generator=g) > 0.5).float()
+
+    got = count_contributions(
+        *(t.to("mps") for t in (means2d, depths, conics, opacities, radii, valid)),
+        mask.to("mps"), w, h,
+    ).cpu()  # fmt: skip
+    want = _brute_force_counts(means2d, depths, conics, opacities, valid, mask, w, h)
+    assert want.sum() > 100 and want[5] == 0
+    assert torch.equal(got.long(), want)

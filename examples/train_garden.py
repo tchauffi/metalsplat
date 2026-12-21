@@ -6,11 +6,17 @@ periodic adaptive density control (split/clone/prune), and periodic
 loss/PSNR logging with saved renders for a couple of held-out eval views.
 Spherical harmonics for view-dependent color (SH_DEGREE, 3 by default).
 
-Usage: uv run python examples/train_garden.py
+`--strategy fastgs` adds FastGS's multi-view error score
+(metalsplat.strategy.FastGSStrategy): it gates densification and, after
+step 15000, prunes every 3000 steps. It writes garden_fastgs_* files
+instead of garden_*.
+
+Usage: uv run python examples/train_garden.py [--strategy fastgs]
 """
 
 from __future__ import annotations
 
+import argparse
 import time
 from pathlib import Path
 
@@ -24,6 +30,7 @@ from metalsplat.filter3d import compute_3d_filter
 from metalsplat.losses import gaussian_splatting_loss, psnr
 from metalsplat.optim import SparseAdam, sh_lr_scale
 from metalsplat.seed import seed_uncovered_regions
+from metalsplat.strategy import FastGSStrategy
 from metalsplat.training import (
     GaussianTrainingState,
     calibrate_initial_scale,
@@ -122,6 +129,17 @@ PRUNE_OPACITY_THRESH = 0.005
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--strategy",
+        choices=("default", "fastgs"),
+        default="default",
+        help="densification: 3DGS adaptive density control, or the same gated "
+        "by FastGS's multi-view error score (see metalsplat.strategy)",
+    )
+    args = parser.parse_args()
+    name = "garden" if args.strategy == "default" else f"garden_{args.strategy}"
+
     if not torch.backends.mps.is_available():
         raise RuntimeError("MPS is not available on this machine.")
     if not DATA_ROOT.exists():
@@ -236,7 +254,7 @@ def main() -> None:
                 torch.mps.synchronize()
                 psnrs.append(psnr(pred, scene.images[idx]).item())
                 if k < EVAL_IMAGES_SAVED:
-                    save_image(pred, OUT_DIR / f"garden_eval_{k}_step{step}.png")
+                    save_image(pred, OUT_DIR / f"{name}_eval_{k}_step{step}.png")
             mean_psnr = sum(psnrs) / len(psnrs)
             print(
                 f"  eval PSNR ({len(psnrs)} held-out views): {mean_psnr:.2f} dB",
@@ -251,7 +269,7 @@ def main() -> None:
         if mean_psnr > best[0]:
             best = (mean_psnr, step)
             save_ply(
-                state.model, OUT_DIR / "garden_best.ply", filter_3d=state.filter_3d
+                state.model, OUT_DIR / f"{name}_best.ply", filter_3d=state.filter_3d
             )
 
     best = (float("-inf"), 0)  # (psnr, step) of the best checkpoint so far
@@ -274,6 +292,17 @@ def main() -> None:
     state = GaussianTrainingState(
         model, make_optimizer, filter_3d=compute_filter_3d(model)
     )
+    # FastGS's score and pruning; the densify schedule stays this script's.
+    fastgs = (
+        FastGSStrategy(
+            split_scale=split_scale,
+            cameras=train_cameras,
+            images=[scene.images[i] for i in train_idx],
+            background=background,
+        )
+        if args.strategy == "fastgs"
+        else None
+    )
     if state.filter_3d is not None:
         seen = (state.filter_3d > 0).float().mean().item()
         print(
@@ -282,7 +311,7 @@ def main() -> None:
         )
 
     print("Saving target/initial renders for eval view 0...", flush=True)
-    save_image(scene.images[eval_idx[0]], OUT_DIR / "garden_target_0.png")
+    save_image(scene.images[eval_idx[0]], OUT_DIR / f"{name}_target_0.png")
     eval_and_save(0)
 
     previous_sh_degree = state.model.active_sh_degree
@@ -333,6 +362,7 @@ def main() -> None:
                 max_points=DENSIFY_MAX_POINTS,
                 grad_threshold=densify_threshold,
                 max_world_size=max_world_size if prune_large else None,
+                candidate_mask=fastgs.densify_mask(state) if fastgs else None,
             )
             # `stats.grad_threshold` is None when the round did nothing and
             # so never computed a bar. Freezing that would leave the
@@ -400,6 +430,18 @@ def main() -> None:
                     flush=True,
                 )
 
+        if (
+            fastgs
+            and fastgs.prune_score_start < step < NUM_ITERS
+            and step % fastgs.prune_score_interval == 0
+        ):
+            n_pruned = fastgs.multi_view_prune(state)
+            print(
+                f"  multi-view prune @ step {step}: -{n_pruned} "
+                f"(n={state.model.num_points})",
+                flush=True,
+            )
+
         if FILTER_3D_SCALE and FILTER_3D_REFRESH and step % FILTER_3D_REFRESH == 0:
             # Means drift between refreshes, so inheritance is only an
             # approximation; rebuild from the cameras periodically.
@@ -415,13 +457,13 @@ def main() -> None:
             eval_and_save(step)
 
     eval_and_save(NUM_ITERS)
-    ply_path = OUT_DIR / "garden.ply"
+    ply_path = OUT_DIR / f"{name}.ply"
     save_ply(state.model, ply_path, filter_3d=state.filter_3d)
     print(
         f"Done. Renders saved to {OUT_DIR}, final scene saved to {ply_path}", flush=True
     )
     print(
-        f"Best held-out PSNR {best[0]:.2f} dB @ step {best[1]} -> {OUT_DIR / 'garden_best.ply'}",
+        f"Best held-out PSNR {best[0]:.2f} dB @ step {best[1]} -> {OUT_DIR / (name + '_best.ply')}",
         flush=True,
     )
 

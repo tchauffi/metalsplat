@@ -12,7 +12,7 @@ from metalsplat.gaussians import GaussianModel
 from metalsplat.gaussians_2dgs import Gaussian2DModel
 from metalsplat.ops.project import project_gaussians, project_raw_gaussians
 from metalsplat.ops.project_2dgs import project_gaussians_2dgs
-from metalsplat.ops.rasterize import rasterize_gaussians
+from metalsplat.ops.rasterize import count_contributions, rasterize_gaussians
 from metalsplat.ops.rasterize_2dgs import rasterize_gaussians_2dgs
 from metalsplat.ops.sh import sh_colors
 from metalsplat.ops.tiling import DEFAULT_TILE_SIZE
@@ -173,6 +173,45 @@ def render(
             radii=radii,
         )
     return result
+
+
+@torch.no_grad()
+def contribution_counts(
+    model: GaussianModel,
+    camera: Camera,
+    mask: torch.Tensor,
+    near: float = 0.2,
+    eps2d: float = 0.3,
+    tile_size: int = DEFAULT_TILE_SIZE,
+    antialias: bool = True,
+    filter_3d: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """For each gaussian, how many pixels of `camera`'s view with `mask` set
+    it is blended into by `render(model, camera, ...)` with the same
+    arguments: alpha above 1/255, before the pixel saturates. Returns (N,)
+    int32. `mask` is (H, W), any nonzero value counts. FastGS's
+    densification score (metalsplat.strategy.FastGSStrategy) is these counts
+    over each view's high-error pixels.
+    """
+    opacities = model.opacities
+    if filter_3d is None:
+        project, scales, quats = (
+            project_raw_gaussians, model.raw_scales, model.raw_quats
+        )  # fmt: skip
+    else:
+        scales, opacities = apply_3d_filter(model.scales, opacities, filter_3d)
+        project, quats = project_gaussians, model.quats
+    means2d, depths, conics, radii, valid, compensation = project(
+        model.means, scales, quats, camera.R_wc, camera.t_wc,
+        camera.fx, camera.fy, camera.cx, camera.cy, camera.img_width,
+        camera.img_height, near=near, eps2d=eps2d,
+    )  # fmt: skip
+    if antialias:
+        opacities = opacities * compensation
+    return count_contributions(
+        means2d, depths, conics, opacities, radii, valid, mask,
+        camera.img_width, camera.img_height, tile_size,
+    )  # fmt: skip
 
 
 class Render2DGSAux(NamedTuple):

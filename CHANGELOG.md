@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group). Plain 3DGS rendering and a fixed densification threshold by
   default: 33.06 PSNR / 0.9687 SSIM / 0.0382 LPIPS averaged over the 8
   scenes, against 33.31 PSNR for the 3DGS paper.
+- `metalsplat.strategy.FastGSStrategy` (`--strategy fastgs` in
+  `train_blender.py` and `train_garden.py`): FastGS's multi-view consistent
+  densification and pruning. A gaussian splits or clones only if it is
+  blended into enough of the worst-L1 pixels of 10 sampled views, and
+  after step 15000 gaussians scoring highest on those pixels (weighted by
+  each view's loss) or with opacity under 0.1 are pruned every 3000 steps.
+  `metalsplat.rendering.contribution_counts` gives the per-gaussian counts
+  (a new forward-only kernel). Against the default strategy: lego 243k ->
+  70k gaussians, 35.52 -> 34.62 PSNR, 11.1 -> 6.1 min; ficus 146k -> 33k,
+  -0.15 dB; garden 328k -> 214k, -0.17 dB.
 - `examples/profile_step.py`: times every stage of a training step on a
   trained model (forward and backward per pipeline stage, optimizer,
   strategy), against the un-instrumented step, with tile-list counters.

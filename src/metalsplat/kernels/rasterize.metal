@@ -311,3 +311,48 @@ kernel void rasterize_backward(
         }
     }
 }
+
+// Forward-only: for each pixel with mask[p] != 0, adds 1 to count[g] for
+// every gaussian g the pixel composites -- the same alpha cutoff and the
+// same saturation stop as rasterize_forward, so "composites" means exactly
+// what it does there. FastGS's multi-view densification score is these
+// counts over the high-error pixels of a few sampled views.
+kernel void rasterize_count_contributions(
+    device const float* means2d,             // (N,2)
+    device const float* conics,               // (N,3)
+    device const float* opacities,             // (N,)
+    device const int* sorted_ids,               // (M,)
+    device const int* tile_bins,                 // (num_tiles,2)
+    device const float* mask,                     // (H,W), nonzero = count this pixel
+    constant int& tiles_x,
+    constant int& img_width,
+    constant int& img_height,
+    constant int& tile_size,
+    device atomic_int* counts,                       // (N,), accumulated
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 local_pos [[thread_position_in_threadgroup]])
+{
+    uint px = tg_pos.x * uint(tile_size) + local_pos.x;
+    uint py = tg_pos.y * uint(tile_size) + local_pos.y;
+    if (px >= uint(img_width) || py >= uint(img_height)) return;
+    if (mask[py * uint(img_width) + px] == 0.0) return;
+
+    uint tile_id = tg_pos.y * uint(tiles_x) + tg_pos.x;
+    int start = tile_bins[tile_id * 2 + 0];
+    int end = tile_bins[tile_id * 2 + 1];
+    float2 pixel_center = float2(float(px) + 0.5, float(py) + 0.5);
+    float T = 1.0;
+
+    for (int idx = start; idx < end; idx++) {
+        int gid = sorted_ids[idx];
+        float2 d = pixel_center - float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
+        float power;
+        float alpha = gaussian_alpha(
+            d, conics[gid * 3 + 0], conics[gid * 3 + 1], conics[gid * 3 + 2], opacities[gid], power);
+        if (alpha < (1.0 / 255.0)) continue;
+        float test_T = T * (1.0 - alpha);
+        if (test_T < 1e-4) break;
+        atomic_fetch_add_explicit(&counts[gid], 1, memory_order_relaxed);
+        T = test_T;
+    }
+}
