@@ -94,6 +94,8 @@ inline float ray_splat_alpha(
     return alpha;
 }
 
+#define FORWARD_BATCH 256
+
 kernel void rasterize_2dgs_forward(
     device const float* means2d,             // (N,2)
     device const float* transform,            // (N,9) row-major 3x3
@@ -119,11 +121,27 @@ kernel void rasterize_2dgs_forward(
     device float* out_final_T,                               // (H,W)
     device int* out_last_contributor,                        // (H,W)
     uint2 tg_pos [[threadgroup_position_in_grid]],
-    uint2 local_pos [[thread_position_in_threadgroup]])
+    uint2 local_pos [[thread_position_in_threadgroup]],
+    uint local_idx [[thread_index_in_threadgroup]])
 {
+    // Batched through threadgroup memory, with the walk stopping once every
+    // pixel of the tile has saturated: see rasterize.metal's forward.
+    threadgroup float3 sh_row0[FORWARD_BATCH];
+    threadgroup float3 sh_row1[FORWARD_BATCH];
+    threadgroup float3 sh_row2[FORWARD_BATCH];
+    threadgroup float2 sh_mean2d[FORWARD_BATCH];
+    threadgroup float sh_opacity[FORWARD_BATCH];
+    threadgroup float3 sh_color[FORWARD_BATCH];
+    threadgroup float3 sh_normal[FORWARD_BATCH];
+    threadgroup float sh_depth_fallback[FORWARD_BATCH];
+    threadgroup atomic_uint n_done;
+
     uint px = tg_pos.x * uint(tile_size) + local_pos.x;
     uint py = tg_pos.y * uint(tile_size) + local_pos.y;
-    if (px >= uint(img_width) || py >= uint(img_height)) return;
+    // No early return: every thread must reach the barriers.
+    bool inside = (px < uint(img_width)) && (py < uint(img_height));
+    uint n_threads = uint(tile_size * tile_size);
+    bool done = !inside;
 
     uint tile_id = tg_pos.y * uint(tiles_x) + tg_pos.x;
     int start = tile_bins[tile_id * 2 + 0];
@@ -142,24 +160,42 @@ kernel void rasterize_2dgs_forward(
     // invert (see rasterize_2dgs_backward's module-level derivation).
     float A_dist = 0.0, M1_dist = 0.0, M2_dist = 0.0, L_dist = 0.0;
 
-    for (int idx = start; idx < end; idx++) {
-        int gid = sorted_ids[idx];
-        float3 row0 = float3(transform[gid * 9 + 0], transform[gid * 9 + 1], transform[gid * 9 + 2]);
-        float3 row1 = float3(transform[gid * 9 + 3], transform[gid * 9 + 4], transform[gid * 9 + 5]);
-        float3 row2 = float3(transform[gid * 9 + 6], transform[gid * 9 + 7], transform[gid * 9 + 8]);
-        float2 mean2d = float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
+    for (int batch_start = start; batch_start < end; batch_start += FORWARD_BATCH) {
+      int count = min(FORWARD_BATCH, end - batch_start);
+      if (local_idx == 0) atomic_store_explicit(&n_done, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (done) atomic_fetch_add_explicit(&n_done, 1u, memory_order_relaxed);
+      for (int s = int(local_idx); s < count; s += int(n_threads)) {
+          int gid = sorted_ids[batch_start + s];
+          sh_row0[s] = float3(transform[gid * 9 + 0], transform[gid * 9 + 1], transform[gid * 9 + 2]);
+          sh_row1[s] = float3(transform[gid * 9 + 3], transform[gid * 9 + 4], transform[gid * 9 + 5]);
+          sh_row2[s] = float3(transform[gid * 9 + 6], transform[gid * 9 + 7], transform[gid * 9 + 8]);
+          sh_mean2d[s] = float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
+          sh_opacity[s] = opacities[gid];
+          sh_color[s] = float3(colors[gid * 3 + 0], colors[gid * 3 + 1], colors[gid * 3 + 2]);
+          sh_normal[s] = float3(normal[gid * 3 + 0], normal[gid * 3 + 1], normal[gid * 3 + 2]);
+          sh_depth_fallback[s] = depths[gid];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (atomic_load_explicit(&n_done, memory_order_relaxed) == n_threads) break;
 
+      for (int j = 0; j < count && !done; j++) {
+        int idx = batch_start + j;
         float3 hu, hv; float wloc, u, v, z_hit, raw, rho; bool degenerate, uv_active;
         float alpha = ray_splat_alpha(
-            row0, row1, row2, mean2d, pcx, pcy, opacities[gid], near, filter_size, depths[gid],
+            sh_row0[j], sh_row1[j], sh_row2[j], sh_mean2d[j], pcx, pcy, sh_opacity[j], near,
+            filter_size, sh_depth_fallback[j],
             hu, hv, wloc, u, v, degenerate, uv_active, z_hit, raw, rho);
 
         if (alpha < (1.0 / 255.0)) continue;
         float test_T = T * (1.0 - alpha);
-        if (test_T < 1e-4) break;
+        if (test_T < 1e-4) {
+            done = true;
+            break;
+        }
 
-        float3 color = float3(colors[gid * 3 + 0], colors[gid * 3 + 1], colors[gid * 3 + 2]);
-        float3 normal_g = float3(normal[gid * 3 + 0], normal[gid * 3 + 1], normal[gid * 3 + 2]);
+        float3 color = sh_color[j];
+        float3 normal_g = sh_normal[j];
         float weight = T * alpha;
 
         accum += weight * color;
@@ -181,7 +217,9 @@ kernel void rasterize_2dgs_forward(
 
         T = test_T;
         last_contributor = idx;
+      }
     }
+    if (!inside) return;
 
     accum += T * float3(background[0], background[1], background[2]);
 
@@ -310,6 +348,7 @@ kernel void rasterize_2dgs_backward(
     uint local_idx [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    threadgroup atomic_int tile_last;
     threadgroup float3 sh_row0[BACKWARD_BATCH];
     threadgroup float3 sh_row1[BACKWARD_BATCH];
     threadgroup float3 sh_row2[BACKWARD_BATCH];
@@ -354,7 +393,15 @@ kernel void rasterize_2dgs_backward(
     float M2_run = active ? dist_m2[pixel_idx] : 0.0;
     float Asuf = 0.0, M1suf = 0.0, M2suf = 0.0, Lsuf = 0.0;
 
-    for (int batch_end = end; batch_end > start; batch_end -= BACKWARD_BATCH) {
+    // Start at the tile's deepest last contributor, as in rasterize.metal.
+    if (local_idx == 0) atomic_store_explicit(&tile_last, -1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int simd_last = simd_max(last);
+    if (lane == 0) atomic_fetch_max_explicit(&tile_last, simd_last, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int walk_end = min(end, atomic_load_explicit(&tile_last, memory_order_relaxed) + 1);
+
+    for (int batch_end = walk_end; batch_end > start; batch_end -= BACKWARD_BATCH) {
         int batch_start = max(start, batch_end - BACKWARD_BATCH);
         int count = batch_end - batch_start;
 
@@ -526,6 +573,9 @@ kernel void rasterize_2dgs_backward(
                 }
             }
 
+            // Skip the reductions when no lane composited this gaussian
+            // (g_pixels marks exactly that); simd_any is uniform.
+            if (!simd_any(g_pixels != 0.0)) continue;
             float r_row0x = simd_sum(g_row0.x), r_row0y = simd_sum(g_row0.y), r_row0z = simd_sum(g_row0.z);
             float r_row1x = simd_sum(g_row1.x), r_row1y = simd_sum(g_row1.y), r_row1z = simd_sum(g_row1.z);
             float r_row2x = simd_sum(g_row2.x), r_row2y = simd_sum(g_row2.y), r_row2z = simd_sum(g_row2.z);

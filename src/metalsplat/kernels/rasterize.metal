@@ -15,6 +15,14 @@ inline float gaussian_alpha(float2 d, float a, float b, float c, float opacity, 
     return min(0.99, opacity * exp(power));
 }
 
+// Forward. The threadgroup walks its tile's list in batches: each batch is
+// loaded once into threadgroup memory (every pixel of the tile reads every
+// gaussian, so this replaces T*T device reads with one), and the walk stops
+// as soon as every pixel of the tile has saturated, instead of each thread
+// reaching that point alone. Each pixel still composites the same gaussians
+// in the same order, so the output is unchanged.
+#define FORWARD_BATCH 256
+
 kernel void rasterize_forward(
     device const float* means2d,             // (N,2)
     device const float* conics,               // (N,3) a,b,c
@@ -33,11 +41,22 @@ kernel void rasterize_forward(
     device float* out_final_T,                          // (H,W)
     device int* out_last_contributor,                     // (H,W)
     uint2 tg_pos [[threadgroup_position_in_grid]],
-    uint2 local_pos [[thread_position_in_threadgroup]])
+    uint2 local_pos [[thread_position_in_threadgroup]],
+    uint local_idx [[thread_index_in_threadgroup]])
 {
+    threadgroup float2 sh_mean[FORWARD_BATCH];
+    threadgroup float3 sh_conic[FORWARD_BATCH];
+    threadgroup float sh_opacity[FORWARD_BATCH];
+    threadgroup float3 sh_color[FORWARD_BATCH];
+    threadgroup float sh_depth[FORWARD_BATCH];
+    threadgroup atomic_uint n_done;
+
     uint px = tg_pos.x * uint(tile_size) + local_pos.x;
     uint py = tg_pos.y * uint(tile_size) + local_pos.y;
-    if (px >= uint(img_width) || py >= uint(img_height)) return;
+    // No early return: every thread must reach the barriers below, so
+    // out-of-bounds threads stay alive, already "done".
+    bool inside = (px < uint(img_width)) && (py < uint(img_height));
+    uint n_threads = uint(tile_size * tile_size);
 
     uint tile_id = tg_pos.y * uint(tiles_x) + tg_pos.x;
     int start = tile_bins[tile_id * 2 + 0];
@@ -48,26 +67,49 @@ kernel void rasterize_forward(
     float accum_depth = 0.0;
     float T = 1.0;
     int last_contributor = -1;
+    bool done = !inside;
 
-    for (int idx = start; idx < end; idx++) {
-        int gid = sorted_ids[idx];
-        float2 mean = float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
-        float2 d = pixel_center - mean;
-        float a = conics[gid * 3 + 0], b = conics[gid * 3 + 1], c = conics[gid * 3 + 2];
-        float power;
-        float alpha = gaussian_alpha(d, a, b, c, opacities[gid], power);
-        if (alpha < (1.0 / 255.0)) continue;
+    for (int batch_start = start; batch_start < end; batch_start += FORWARD_BATCH) {
+        int count = min(FORWARD_BATCH, end - batch_start);
+        // Thread 0 may reset the counter while a slower thread still reads
+        // the previous batch's value: harmless, since the walk only stops
+        // when every thread is done, and then nobody resets it.
+        if (local_idx == 0) atomic_store_explicit(&n_done, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (done) atomic_fetch_add_explicit(&n_done, 1u, memory_order_relaxed);
+        // Strided, as in the backward: fewer threads than slots below 16x16.
+        for (int s = int(local_idx); s < count; s += int(n_threads)) {
+            int gid = sorted_ids[batch_start + s];
+            sh_mean[s] = float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
+            sh_conic[s] = float3(conics[gid * 3 + 0], conics[gid * 3 + 1], conics[gid * 3 + 2]);
+            sh_opacity[s] = opacities[gid];
+            sh_color[s] = float3(colors[gid * 3 + 0], colors[gid * 3 + 1], colors[gid * 3 + 2]);
+            sh_depth[s] = depths[gid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&n_done, memory_order_relaxed) == n_threads) break;
 
-        float test_T = T * (1.0 - alpha);
-        if (test_T < 1e-4) break;
+        for (int j = 0; j < count && !done; j++) {
+            float2 d = pixel_center - sh_mean[j];
+            float3 cn = sh_conic[j];
+            float power;
+            float alpha = gaussian_alpha(d, cn.x, cn.y, cn.z, sh_opacity[j], power);
+            if (alpha < (1.0 / 255.0)) continue;
 
-        float3 color = float3(colors[gid * 3 + 0], colors[gid * 3 + 1], colors[gid * 3 + 2]);
-        float weight = T * alpha;
-        accum += weight * color;
-        accum_depth += weight * depths[gid];
-        T = test_T;
-        last_contributor = idx;
+            float test_T = T * (1.0 - alpha);
+            if (test_T < 1e-4) {
+                done = true;
+                break;
+            }
+
+            float weight = T * alpha;
+            accum += weight * sh_color[j];
+            accum_depth += weight * sh_depth[j];
+            T = test_T;
+            last_contributor = batch_start + j;
+        }
     }
+    if (!inside) return;
 
     accum += T * float3(background[0], background[1], background[2]);
 
@@ -94,8 +136,10 @@ kernel void rasterize_forward(
 //     threadgroup memory per batch.
 //
 // The cost of lockstep is that a thread whose pixel saturated early still
-// loops over the rest of the tile doing nothing. That is the same trade the
-// reference CUDA implementation makes.
+// loops over the rest of the tile doing nothing. Two things bound that:
+// the walk starts at the tile's deepest last contributor rather than the
+// end of its list (nothing behind it touched any pixel), and a SIMD group
+// skips its reductions for a gaussian none of its lanes composited.
 #define BACKWARD_BATCH 256
 
 kernel void rasterize_backward(
@@ -123,6 +167,7 @@ kernel void rasterize_backward(
     uint local_idx [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    threadgroup atomic_int tile_last;
     threadgroup float2 sh_mean[BACKWARD_BATCH];
     threadgroup float3 sh_conic[BACKWARD_BATCH];
     threadgroup float sh_opacity[BACKWARD_BATCH];
@@ -150,7 +195,16 @@ kernel void rasterize_backward(
     float T = active ? final_T[pixel_idx] : 0.0;
     float3 A = float3(background[0], background[1], background[2]);  // suffix colour, starts at A_k = background
 
-    for (int batch_end = end; batch_end > start; batch_end -= BACKWARD_BATCH) {
+    // The deepest last contributor of any pixel in the tile: the list
+    // behind it contributed to no pixel. -1 if none did (background tile).
+    if (local_idx == 0) atomic_store_explicit(&tile_last, -1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int simd_last = simd_max(last);
+    if (lane == 0) atomic_fetch_max_explicit(&tile_last, simd_last, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int walk_end = min(end, atomic_load_explicit(&tile_last, memory_order_relaxed) + 1);
+
+    for (int batch_end = walk_end; batch_end > start; batch_end -= BACKWARD_BATCH) {
         int batch_start = max(start, batch_end - BACKWARD_BATCH);
         int count = batch_end - batch_start;
 
@@ -174,6 +228,7 @@ kernel void rasterize_backward(
             float2 g_mean = float2(0.0);
             float g_opacity = 0.0;
             float g_abs = 0.0;
+            bool composited = false;
 
             // Gaussians past this pixel's last contributor never affected it.
             if (active && (batch_start + j) <= last) {
@@ -183,6 +238,7 @@ kernel void rasterize_backward(
                 float power;
                 float alpha = gaussian_alpha(d, cn.x, cn.y, cn.z, opacity, power);
                 if (alpha >= (1.0 / 255.0)) {
+                    composited = true;
                     T = T / (1.0 - alpha);  // recover T_i from T_{i+1}
                     float3 color = sh_color[j];
 
@@ -219,6 +275,9 @@ kernel void rasterize_backward(
             }
 
             // One atomic per SIMD group instead of one per contributing pixel.
+            // simd_any is uniform across the group, so the simd_sums inside
+            // are still reached by every lane or by none.
+            if (!simd_any(composited)) continue;
             float r_col_x = simd_sum(g_color.x);
             float r_col_y = simd_sum(g_color.y);
             float r_col_z = simd_sum(g_color.z);
