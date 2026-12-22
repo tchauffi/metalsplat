@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tile once all its pixels have saturated. Lego, 245k gaussians,
   800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
   training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
+- `GaussianTrainingState.record_visibility` no longer makes the CPU wait
+  for the GPU every step, and one kernel replaces the gathers and
+  `searchsorted` after the tile sort: a training step 19.7 -> 19.0 ms on
+  lego (245k gaussians, 800x800), 12.6 -> 12.0 ms on garden (328k,
+  648x420), with identical output.
 - 3DGS tile binning puts each gaussian only in the tiles its ellipse
   overlaps, not every tile of its bounding rectangle, with bit-identical
   renders. Lego, 245k gaussians, 800x800: 21% fewer (gaussian, tile)

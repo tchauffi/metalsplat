@@ -20,9 +20,9 @@ against. On the garden scene (438k gaussians, 1.97M pairs, 1297x840) that
 version cost 16.3ms, of which the sort was only 4.6ms; the remaining 11.7ms
 was expansion and gather traffic -- `repeat_interleave` to assign each pair
 to a gaussian, integer div/mod to turn a flat index into a tile coordinate,
-mask compaction, and several gathers over million-element arrays. Two
-kernels collapse all of that into one pass per gaussian, leaving the sort
-as the dominant remaining cost.
+mask compaction, and several gathers over million-element arrays. The
+kernels collapse all of that into one pass per gaussian before the sort and
+one per pair after it, leaving the sort as the dominant remaining cost.
 """
 
 from __future__ import annotations
@@ -191,8 +191,9 @@ def _emit_and_sort(
     gaussian_ids)` fill them, and sorts them into per-tile ranges."""
     device = counts.device
     # Exclusive prefix sum gives each gaussian the slot its pairs start at.
-    # The .item() is a genuine device sync, but unavoidable: the pair buffer's
-    # length is data-dependent and has to be known on the host to allocate it.
+    # The .item() is a device sync, for the pair buffer's data-dependent
+    # length. A buffer with spare capacity would avoid it, but sorting 25%
+    # padding costs as much as the sync does (measured on lego and garden).
     inclusive = torch.cumsum(counts, dim=0, dtype=torch.int32)
     total_pairs = int(inclusive[-1].item())
     if total_pairs == 0:
@@ -208,14 +209,17 @@ def _emit_and_sort(
     # the reference produces too, so the two agree exactly rather than
     # only up to a permutation of ties.
     order = torch.argsort(keys, stable=True)
-    sorted_gaussian_ids = gaussian_ids[order].contiguous()
-    # The tile id is the key's high half; no need to have carried it separately.
-    sorted_tile_ids = keys[order] >> 32
-
-    boundaries = torch.arange(tiles_x * tiles_y + 1, device=device)
-    tile_starts_ends = torch.searchsorted(sorted_tile_ids, boundaries)
-    tile_bins = torch.stack([tile_starts_ends[:-1], tile_starts_ends[1:]], dim=-1).to(
-        torch.int32
+    sorted_gaussian_ids = torch.empty_like(gaussian_ids)
+    tile_bins = torch.empty(tiles_x * tiles_y, 2, dtype=torch.int32, device=device)
+    _loader.load("tiling").sorted_tile_ranges(
+        keys,
+        gaussian_ids,
+        order,
+        total_pairs,
+        tiles_x * tiles_y,
+        sorted_gaussian_ids,
+        tile_bins,
+        threads=total_pairs,
     )
 
     return TileBinningResult(
