@@ -68,7 +68,9 @@ class GaussianTrainingState:
     @torch.no_grad()
     def record_visibility(self, visible: torch.Tensor) -> None:
         """Counts this step towards `grad_count` for the `visible` gaussians."""
-        self.grad_count[visible] += 1.0
+        # Not `grad_count[visible] += 1`: a boolean mask index makes the CPU
+        # wait for the GPU every step.
+        self.grad_count += visible
 
     def replace_model(
         self,

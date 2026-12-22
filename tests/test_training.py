@@ -71,3 +71,10 @@ def test_estimate_scene_scale_is_the_nearest_neighbour_spacing():
         torch.meshgrid(*[torch.arange(6.0)] * 3, indexing="ij"), dim=-1
     ).reshape(-1, 3)
     assert estimate_scene_scale(grid * 0.25) == pytest.approx(0.25)
+
+
+def test_record_visibility_counts_steps_seen():
+    state = _stepped_state()
+    state.record_visibility(torch.tensor([True, False, True, False, False]))
+    state.record_visibility(torch.tensor([True, True, False, False, False]))
+    assert state.grad_count.tolist() == [2.0, 1.0, 1.0, 0.0, 0.0]

@@ -295,3 +295,30 @@ kernel void ellipse_tile_pairs(
         }
     }
 }
+
+// After the sort: gathers the gaussian ids into sorted order and finds each
+// tile's [start, end) range, one thread per pair. Where the tile id steps
+// from `prev` to `t`, every tile in (prev, t] starts here and every tile in
+// [prev, t) ends here, so empty tiles get an empty range at their position.
+kernel void sorted_tile_ranges(
+    device const long* keys,            // (M,) unsorted, from the pair kernels
+    device const int* gaussian_ids,      // (M,) unsorted
+    device const long* order,             // (M,) argsort of keys
+    constant int& num_pairs,
+    constant int& num_tiles,
+    device int* sorted_gaussian_ids,        // (M,) out
+    device int* tile_bins,                   // (num_tiles, 2) out
+    uint gid [[thread_position_in_grid]])
+{
+    int i = int(gid);
+    long src = order[i];
+    sorted_gaussian_ids[i] = gaussian_ids[src];
+    int t = int(keys[src] >> 32);
+    int prev = i > 0 ? int(keys[order[i - 1]] >> 32) : -1;
+    for (int k = prev + 1; k <= t; ++k) tile_bins[2 * k] = i;
+    for (int k = max(prev, 0); k < t; ++k) tile_bins[2 * k + 1] = i;
+    if (i == num_pairs - 1) {
+        for (int k = t; k < num_tiles; ++k) tile_bins[2 * k + 1] = num_pairs;
+        for (int k = t + 1; k < num_tiles; ++k) tile_bins[2 * k] = num_pairs;
+    }
+}

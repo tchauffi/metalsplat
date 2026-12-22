@@ -349,3 +349,16 @@ def test_opacity_aware_extent_matches_reference():
     faint = (opacities <= 1.0 / 255.0).nonzero().flatten()
     assert faint.numel() > 0
     assert not torch.isin(ref.sorted_gaussian_ids, faint.to(torch.int32)).any()
+
+
+@pytest.mark.parametrize("tiles", [[0], [40], [116], [3, 4, 50], [0, 60, 116]])
+def test_empty_tiles_get_empty_ranges(tiles):
+    # One small gaussian in each listed tile of the 13x9 grid; every other
+    # tile -- before, between and after them -- must come out empty.
+    t = torch.tensor(tiles)
+    means2d = torch.stack([t % 13, t // 13], dim=-1) * 16.0 + 1.5
+    n = len(tiles)
+    radii, valid = torch.full((n,), 1.0), torch.ones(n)
+    ref = _compare(means2d, torch.arange(n) + 1.0, radii, valid)
+    lengths = ref.tile_bins[:, 1] - ref.tile_bins[:, 0]
+    assert lengths.nonzero().flatten().tolist() == tiles
