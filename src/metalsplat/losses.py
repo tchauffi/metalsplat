@@ -261,7 +261,35 @@ def normal_consistency_loss(
     Only defined on interior pixels (finite differences need both
     neighbours), so this compares `rendered_normal[1:-1, 1:-1]` against
     the pseudo-normal.
+
+    On MPS this is one fused Metal kernel each way
+    (metalsplat.ops.normal_consistency), with the same value and gradients
+    as `_normal_consistency_torch`, which it falls back to elsewhere.
     """
+    if (
+        rendered_depth.device.type == "mps"
+        and rendered_depth.dtype == rendered_normal.dtype == alpha.dtype
+        and rendered_depth.dtype == torch.float32
+        and min(rendered_depth.shape) >= 3
+        and not alpha.requires_grad
+    ):
+        from metalsplat.ops.normal_consistency import FusedNormalConsistency
+
+        return FusedNormalConsistency.apply(
+            rendered_normal, rendered_depth, alpha, camera.R_wc,
+            camera.fx, camera.fy, camera.cx, camera.cy,
+        )  # fmt: skip
+    return _normal_consistency_torch(rendered_normal, rendered_depth, alpha, camera)
+
+
+def _normal_consistency_torch(
+    rendered_normal: torch.Tensor,  # (H, W, 3), world-space, from render_2dgs
+    rendered_depth: torch.Tensor,  # (H, W), camera-space z, from render_2dgs
+    alpha: torch.Tensor,  # (H, W) accumulated opacity, i.e. 1 - render_2dgs's final_T
+    camera: Camera,
+) -> torch.Tensor:
+    """The plain-PyTorch normal-consistency loss: reference for the fused
+    kernel, and the fallback wherever it does not apply."""
     h, w = rendered_depth.shape
     # Expected depth. The `where` is not just cosmetic: a plain
     # `rendered_depth / alpha.clamp_min(eps)` would send gradients through

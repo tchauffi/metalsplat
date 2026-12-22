@@ -870,3 +870,61 @@ def test_tiles_that_saturate_early_on_an_uneven_image(tile_size):
         want = ref_inputs[k].grad.reshape(inputs[k].shape)
         got = inputs[k].grad.cpu()
         assert torch.allclose(got, want, atol=2e-3, rtol=2e-2), name
+
+
+@pytest.mark.parametrize("tile_size", [4, 6, 16, 32])
+def test_block_culling_keeps_every_contributing_splat(tile_size):
+    """2DGS twin of the 3DGS test of the same name: thin, tilted and nearly
+    edge-on splats, many reaching only some of a tile's 8x4 blocks, and a few
+    so close that their plane crosses the camera's. A block test that dropped
+    a splat it should keep would change the maps against the brute force."""
+    w, h, f, near, n = 40, 27, 40.0, 0.1, 400
+    g = torch.Generator().manual_seed(4)
+    z = torch.rand(n, generator=g) * 3.0 + 1.0
+    z[:10] = 0.3
+    u = torch.rand(n, generator=g) * (w + 4) - 2.0
+    v = torch.rand(n, generator=g) * (h + 4) - 2.0
+    means = torch.stack([(u - w / 2) / f * z, (v - h / 2) / f * z, z], dim=-1)
+    scales = torch.stack(
+        [torch.rand(n, generator=g) * 0.4 + 0.01, torch.full((n,), 0.015)], dim=-1
+    )
+    raw_quats = torch.randn(n, 4, generator=g)
+    quats = raw_quats / raw_quats.norm(dim=-1, keepdim=True)
+    opacities = torch.rand(n, generator=g) ** 3 * 0.5 + 0.002
+    colors = torch.rand(n, 3, generator=g)
+    proj = project_gaussians_2dgs_ref(
+        means, scales, quats, torch.eye(3), torch.zeros(3), f, f, w / 2, h / 2,
+        w, h, near=near, opacities=opacities,
+    )  # fmt: skip
+
+    want = [
+        t.clone().requires_grad_()
+        for t in (proj.means2d, proj.transform, proj.normal, opacities, colors)
+    ]
+    ref = rasterize_gaussians_2dgs_ref(
+        want[0], proj.depths, want[1], want[2], want[3], want[4], proj.valid,
+        w, h, near=near, filter_size=FILTER_SIZE,
+    )  # fmt: skip
+    up = torch.randn(h, w, 3, generator=g)
+    (ref["image"] * up).sum().backward()
+
+    got = [
+        t.to("mps").requires_grad_()
+        for t in (
+            proj.means2d, proj.transform.reshape(n, 9), proj.normal, opacities, colors
+        )
+    ]  # fmt: skip
+    image, depth, normal, _, _ = rasterize_gaussians_2dgs(
+        got[0], got[1], got[2], got[3], got[4], proj.depths.to("mps"),
+        proj.rects.to("mps"), proj.valid.to("mps"), w, h, near=near,
+        filter_size=FILTER_SIZE, tile_size=tile_size,
+    )  # fmt: skip
+    (image * up.to("mps")).sum().backward()
+    torch.mps.synchronize()
+
+    assert torch.allclose(image.cpu(), ref["image"], atol=1e-3)
+    assert torch.allclose(depth.cpu(), ref["depth"], atol=2e-3, rtol=1e-3)
+    assert torch.allclose(normal.cpu(), ref["normal"], atol=1e-3)
+    for k, name in ((0, "means2d"), (1, "transform"), (3, "opacities"), (4, "colors")):
+        a, b = got[k].grad.cpu(), want[k].grad.reshape(got[k].shape)
+        assert (a - b).norm() <= 1e-2 * b.norm(), name
