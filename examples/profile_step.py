@@ -4,9 +4,9 @@ Loads a scene and a trained .ply (examples/train_blender.py writes both),
 builds the training-time optimizer and densification strategy, then times
 every stage of a step with torch.mps.synchronize() around it:
 
-    forward   activations, projection, SH colour, tile binning + sort,
+    forward   opacity activation, projection, SH colour, tile binning + sort,
               rasterize, loss (L1 + D-SSIM)
-    backward  loss, rasterize, SH, projection, activations -- one
+    backward  loss, rasterize, SH, projection, opacity -- one
               torch.autograd.grad call per stage, so each is timed alone
     update    optimizer, strategy (every-step work, plus refinement
               amortised over its interval)
@@ -43,8 +43,9 @@ from metalsplat.data.blender import load_blender_scene
 from metalsplat.densify import densify_and_prune, prune_low_opacity
 from metalsplat.export import load_ply
 from metalsplat.losses import gaussian_splatting_loss
-from metalsplat.ops.project import project_gaussians
+from metalsplat.ops.project import project_raw_gaussians
 from metalsplat.ops.rasterize import _RasterizeGaussiansImpl
+from metalsplat.ops.sh import sh_colors
 from metalsplat.ops.tiling import bin_and_sort_gaussians
 from metalsplat.optim import SparseAdam, sh_lr_scale
 from metalsplat.strategy import DefaultStrategy, MCMCStrategy, mcmc_noise_lr_for
@@ -104,32 +105,28 @@ def staged_step(state, strategy, cam, target, bg, lr_means, timer, counters):
     accum = state.grad_accum if strategy.needs_grad_accum else None
 
     # Forward. Leaves are re-created per stage so each backward stops there.
-    def activations():
-        return model.scales, model.quats, model.opacities
-
-    scales, quats, opacities = timer("fwd activations", activations)
-    a_scales, a_quats, a_opac = (
-        t.detach().requires_grad_() for t in (scales, quats, opacities)
-    )
+    # Scales and quaternions are activated inside the projection kernels.
+    opacities = timer("fwd opacity activation", lambda: model.opacities)
     means = model.means
 
     def project():
-        return project_gaussians(
-            means, a_scales, a_quats, cam.R_wc, cam.t_wc, cam.fx, cam.fy,
+        return project_raw_gaussians(
+            means, model.raw_scales, model.raw_quats, cam.R_wc, cam.t_wc, cam.fx, cam.fy,
             cam.cx, cam.cy, cam.img_width, cam.img_height,
         )  # fmt: skip
 
     means2d, depths, conics, radii, valid, _ = timer("fwd project", project)
 
     def sh():
-        view_dirs = torch.nn.functional.normalize(means - cam.position, dim=-1)
-        return model.colors_from_view(view_dirs)
+        return sh_colors(
+            model.raw_sh, means, cam.position.to(means), model.active_sh_degree
+        )
 
     colors = timer("fwd SH colour", sh)
     r_means2d, r_conics, r_colors = (
         t.detach().requires_grad_() for t in (means2d, conics, colors)
     )
-    r_opac = a_opac.detach().requires_grad_()
+    r_opac = opacities.detach().requires_grad_()
 
     def binning():
         return bin_and_sort_gaussians(
@@ -182,19 +179,17 @@ def staged_step(state, strategy, cam, target, bg, lr_means, timer, counters):
 
     def project_bwd():
         return torch.autograd.grad(
-            [means2d, conics], [means, a_scales, a_quats], [g_m2d, g_con]
+            [means2d, conics],
+            [means, model.raw_scales, model.raw_quats],
+            [g_m2d, g_con],
         )
 
-    g_means_p, g_sc, g_q = timer("bwd project", project_bwd)
+    g_means_p, g_rs, g_rq = timer("bwd project", project_bwd)
 
     def activation_bwd():
-        return torch.autograd.grad(
-            [scales, quats, opacities],
-            [model.raw_scales, model.raw_quats, model.raw_opacities],
-            [g_sc, g_q, g_op],
-        )
+        return torch.autograd.grad(opacities, [model.raw_opacities], g_op)
 
-    g_rs, g_rq, g_ro = timer("bwd activations", activation_bwd)
+    (g_ro,) = timer("bwd opacity activation", activation_bwd)
 
     def write_grads():
         model.means.grad = g_means_p + g_means_sh
