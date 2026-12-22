@@ -2,14 +2,14 @@
 per-pair work and torch's sort for the ordering.
 
 Given each gaussian's screen rectangle, depth and validity, this builds:
-- a flat list of (gaussian_id, tile_id) pairs, one per tile a gaussian's
-  rectangle touches, sorted by (tile_id, depth) so that within a tile the
+- a flat list of (gaussian_id, tile_id) pairs, one per tile a gaussian
+  touches, sorted by (tile_id, depth) so that within a tile the
   gaussians are front-to-back;
 - per-tile [start, end) index ranges into that sorted list.
 
 `bin_and_sort_rects` takes the rectangles directly (2DGS computes exact
-ones in its projection); `bin_and_sort_gaussians` derives them from 3DGS's
-conic first.
+ones in its projection); `bin_and_sort_gaussians` starts from 3DGS's conic
+and keeps only the tiles its ellipse overlaps, not its whole rectangle.
 
 This whole stage is non-differentiable (radii/tile membership are discrete/
 structural, matching gsplat), so it deliberately operates outside autograd.
@@ -26,6 +26,8 @@ as the dominant remaining cost.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import torch
 
@@ -66,8 +68,9 @@ def bin_and_sort_gaussians(
     tile_size: int = DEFAULT_TILE_SIZE,
     opacities: torch.Tensor | None = None,  # (N,); see tiling_ref.sigma_extent
 ) -> TileBinningResult:
-    """3DGS binning: each gaussian's rectangle is its conic ellipse, out to
-    the opacity-aware extent (see tiling_ref.sigma_extent)."""
+    """3DGS binning: each gaussian goes into the tiles with a pixel centre
+    column its conic ellipse overlaps, out to the opacity-aware extent (see
+    tiling_ref.sigma_extent)."""
     device = means2d.device
     n = means2d.shape[0]
 
@@ -86,19 +89,38 @@ def bin_and_sort_gaussians(
             opacities,
         )
 
-    valid_c = _as_float_flags(valid)
+    tiles_x = (img_width + tile_size - 1) // tile_size
+    tiles_y = (img_height + tile_size - 1) // tile_size
+    if n == 0:
+        return _empty(tile_size, tiles_x, tiles_y, device)
+
+    lib = _loader.load("tiling")
+    means2d_c = means2d.contiguous().float()
+    conics_c = conics.contiguous().float()
+    depths_c = depths.contiguous().float()
+    extent = sigma_extent(opacities, n, device).contiguous()
     rects = torch.empty(n, 4, dtype=torch.float32, device=device)
-    if n > 0:
-        _loader.load("tiling").ellipse_rects(
-            means2d.contiguous().float(),
-            conics.contiguous().float(),
-            radii.contiguous().float(),
-            valid_c,
-            sigma_extent(opacities, n, device).contiguous(),
-            rects,
-            threads=n,
+    lib.ellipse_rects(
+        means2d_c,
+        conics_c,
+        radii.contiguous().float(),
+        _as_float_flags(valid),
+        extent,
+        rects,
+        threads=n,
+    )
+    ellipse = (rects, means2d_c, conics_c, extent)
+    grid = (tiles_x, tiles_y, float(tile_size))
+
+    counts = torch.empty(n, dtype=torch.int32, device=device)
+    lib.ellipse_tile_counts(*ellipse, *grid, counts, threads=n)
+
+    def emit(offsets, keys, gaussian_ids):
+        lib.ellipse_tile_pairs(
+            *ellipse, depths_c, offsets, *grid, keys, gaussian_ids, threads=n
         )
-    return bin_and_sort_rects(rects, depths, valid_c, img_width, img_height, tile_size)
+
+    return _emit_and_sort(counts, emit, tile_size, tiles_x, tiles_y)
 
 
 @torch.no_grad()
@@ -141,6 +163,33 @@ def bin_and_sort_rects(
         threads=n,
     )
 
+    def emit(offsets, keys, gaussian_ids):
+        lib.tile_pairs(
+            rects_c,
+            depths_c,
+            valid_c,
+            offsets,
+            tiles_x,
+            tiles_y,
+            float(tile_size),
+            keys,
+            gaussian_ids,
+            threads=n,
+        )
+
+    return _emit_and_sort(counts, emit, tile_size, tiles_x, tiles_y)
+
+
+def _emit_and_sort(
+    counts: torch.Tensor,  # (N,) int32, pairs per gaussian
+    emit: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
+    tile_size: int,
+    tiles_x: int,
+    tiles_y: int,
+) -> TileBinningResult:
+    """Allocates the pair buffers from `counts`, has `emit(offsets, keys,
+    gaussian_ids)` fill them, and sorts them into per-tile ranges."""
+    device = counts.device
     # Exclusive prefix sum gives each gaussian the slot its pairs start at.
     # The .item() is a genuine device sync, but unavoidable: the pair buffer's
     # length is data-dependent and has to be known on the host to allocate it.
@@ -152,18 +201,7 @@ def bin_and_sort_rects(
 
     keys = torch.empty(total_pairs, dtype=torch.int64, device=device)
     gaussian_ids = torch.empty(total_pairs, dtype=torch.int32, device=device)
-    lib.tile_pairs(
-        rects_c,
-        depths_c,
-        valid_c,
-        offsets,
-        tiles_x,
-        tiles_y,
-        float(tile_size),
-        keys,
-        gaussian_ids,
-        threads=n,
-    )
+    emit(offsets, keys, gaussian_ids)
 
     # Stable so that pairs tying on both tile and depth stay in ascending
     # gaussian order -- which is the order the kernel emits them in, and what

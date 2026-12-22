@@ -167,3 +167,131 @@ kernel void tile_pairs(
         }
     }
 }
+
+// 3DGS: exact ellipse/tile overlap, one row of tiles at a time.
+//
+// The rectangle of a thin diagonal splat is mostly corner tiles its ellipse
+// never enters. For each tile row this finds the x-interval the ellipse
+// {d : a dx^2 + 2b dx dy + c dy^2 <= t} spans over the row's pixel centres,
+// and keeps only the tiles with a pixel centre column inside it. The
+// rasterizer tests alpha at pixel centres, so a dropped tile holds no pixel
+// it would have composited.
+//
+// At height dy the ellipse spans x = (-b dy -+ sqrt(a t - det dy^2)) / a.
+// The right end is concave in dy and the left end convex, so each one's
+// extreme over the row is at the ellipse's own extremal point, clamped into
+// the row. Mirrored by reference/tiling_ref.py
+// ellipse_overlaps_tile.
+struct EllipseBin {
+    float2 mean;
+    float a, b, det, t;
+    float y_max;      // the ellipse's half-height
+    float dy_right;   // dy of its rightmost point; the leftmost is at -dy_right
+    float pad;        // pixels, for rounding in the mean and the roots
+    bool exact;       // false: use the whole rectangle
+};
+
+inline EllipseBin load_ellipse(device const float* means2d,
+                               device const float* conics,
+                               device const float* extent, uint gid)
+{
+    EllipseBin e;
+    e.mean = float2(means2d[gid * 2 + 0], means2d[gid * 2 + 1]);
+    e.a = conics[gid * 3 + 0];
+    e.b = conics[gid * 3 + 1];
+    float c = conics[gid * 3 + 2];
+    e.det = e.a * c - e.b * e.b;
+    // Nearly singular conics lose det to cancellation: keep their rectangle.
+    e.exact = e.det > 1e-4 * e.a * c;
+    // Slightly enlarged, so rounding can only ever add a tile.
+    e.t = extent[gid] * extent[gid] * 1.005 + 1e-3;
+    e.y_max = sqrt(max(e.a * e.t / e.det, 0.0));
+    e.dy_right = -e.b * sqrt(max(e.t / (c * e.det), 0.0));
+    e.pad = 0.01 + 1e-6 * (fabs(e.mean.x) + fabs(e.mean.y));
+    return e;
+}
+
+// Tiles [first, first + count) of row `ty` the ellipse overlaps, within the
+// rectangle's [min_tx, min_tx + span_x).
+inline int row_span(thread const EllipseBin& e, int ty, int min_tx, int span_x,
+                    float tile_size, thread int& first)
+{
+    first = min_tx;
+    if (!e.exact) return span_x;
+    float y0 = float(ty) * tile_size + 0.5 - e.mean.y;
+    float y1 = y0 + tile_size - 1.0;
+    y0 = max(y0 - e.pad, -e.y_max);
+    y1 = min(y1 + e.pad, e.y_max);
+    if (y0 > y1) return 0;
+    float dr = clamp(e.dy_right, y0, y1), dl = clamp(-e.dy_right, y0, y1);
+    float right = (-e.b * dr + sqrt(max(e.a * e.t - e.det * dr * dr, 0.0))) / e.a;
+    float left = (-e.b * dl - sqrt(max(e.a * e.t - e.det * dl * dl, 0.0))) / e.a;
+    // First tile whose last pixel centre reaches `left`, last tile whose
+    // first pixel centre is within `right`. Clamped before the conversion.
+    float lo = ceil((e.mean.x + left - e.pad + 0.5) / tile_size) - 1.0;
+    float hi = floor((e.mean.x + right + e.pad - 0.5) / tile_size);
+    int last_tx = min_tx + span_x - 1;
+    first = int(clamp(lo, float(min_tx), float(last_tx + 1)));
+    int last = int(clamp(hi, float(min_tx - 1), float(last_tx)));
+    return max(last - first + 1, 0);
+}
+
+kernel void ellipse_tile_counts(
+    device const float* rects,          // (N,4) from ellipse_rects; empty = culled
+    device const float* means2d,         // (N,2)
+    device const float* conics,           // (N,3) a,b,c
+    device const float* extent,            // (N,) half-extent in sigmas
+    constant int& tiles_x,
+    constant int& tiles_y,
+    constant float& tile_size,
+    device int* counts,                      // (N,) out
+    uint gid [[thread_position_in_grid]])
+{
+    int min_tx, min_ty, span_x, span_y;
+    tile_bbox(load_rect(rects, gid), tiles_x, tiles_y, tile_size,
+              min_tx, min_ty, span_x, span_y);
+    int total = span_x * span_y;
+    if (total > 0) {
+        EllipseBin e = load_ellipse(means2d, conics, extent, gid);
+        if (e.exact) {
+            total = 0;
+            int first;
+            for (int ty = 0; ty < span_y; ++ty)
+                total += row_span(e, min_ty + ty, min_tx, span_x, tile_size, first);
+        }
+    }
+    counts[gid] = total;
+}
+
+kernel void ellipse_tile_pairs(
+    device const float* rects,          // (N,4)
+    device const float* means2d,         // (N,2)
+    device const float* conics,           // (N,3) a,b,c
+    device const float* extent,            // (N,)
+    device const float* depths,             // (N,)
+    device const int* offsets,               // (N,) exclusive prefix sum of counts
+    constant int& tiles_x,
+    constant int& tiles_y,
+    constant float& tile_size,
+    device long* out_keys,                     // (M,) out
+    device int* out_gaussian_ids,               // (M,) out
+    uint gid [[thread_position_in_grid]])
+{
+    int min_tx, min_ty, span_x, span_y;
+    tile_bbox(load_rect(rects, gid), tiles_x, tiles_y, tile_size,
+              min_tx, min_ty, span_x, span_y);
+    if (span_x <= 0 || span_y <= 0) return;
+
+    EllipseBin e = load_ellipse(means2d, conics, extent, gid);
+    long depth_bits = (long)as_type<uint>(depths[gid]);
+    int k = offsets[gid];
+    for (int ty = min_ty; ty < min_ty + span_y; ++ty) {
+        int first;
+        int n = row_span(e, ty, min_tx, span_x, tile_size, first);
+        for (int tx = first; tx < first + n; ++tx) {
+            out_keys[k] = ((long)(ty * tiles_x + tx) << 32) | depth_bits;
+            out_gaussian_ids[k] = (int)gid;
+            ++k;
+        }
+    }
+}
