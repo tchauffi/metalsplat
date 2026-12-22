@@ -41,7 +41,8 @@ Repository = "https://github.com/tchauffi/metalsplat"
 Issues = "https://github.com/tchauffi/metalsplat/issues"
 
 [build-system]
-requires = ["uv_build>=0.11.28,<0.12.0"]
+# 0.13 is the first to write pax sdists, which PyPI will require.
+requires = ["uv_build>=0.13.0,<0.15.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
