@@ -11,6 +11,23 @@ using namespace metal;
 // an opaque gaussian reaches before its alpha falls below the rasterizer's
 // 1/255 cutoff. See reference/project_ref.py for why 3 sigma was not enough.
 
+// With raw_params, the kernels take SplatModel's raw parameters and apply
+// its activations themselves (scale = exp(raw), quat = raw / max(|raw|,
+// 1e-8)), and the backward returns gradients for the raw ones: two fewer
+// PyTorch ops and autograd nodes per step, each way.
+inline float3 load_scale(device const float* scales, uint gid, int raw_params)
+{
+    float3 s = float3(scales[gid * 3 + 0], scales[gid * 3 + 1], scales[gid * 3 + 2]);
+    return raw_params ? exp(s) : s;
+}
+
+inline float4 load_quat(device const float* quats, uint gid, int raw_params, thread float& q_len)
+{
+    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    q_len = length(q);
+    return raw_params ? q / max(q_len, 1e-8) : q;
+}
+
 kernel void project_forward(
     device const float* means,        // (N,3)
     device const float* scales,       // (N,3)
@@ -25,6 +42,7 @@ kernel void project_forward(
     constant float& img_height,
     constant float& near,
     constant float& eps2d,
+    constant int& raw_params,           // 1: scales/quats are raw_scales/raw_quats
     device float* out_means2d,          // (N,2)
     device float* out_depths,            // (N,)
     device float* out_conics,             // (N,3) a,b,c
@@ -34,8 +52,9 @@ kernel void project_forward(
     uint gid [[thread_position_in_grid]])
 {
     float3 mean = float3(means[gid * 3 + 0], means[gid * 3 + 1], means[gid * 3 + 2]);
-    float3 scale = float3(scales[gid * 3 + 0], scales[gid * 3 + 1], scales[gid * 3 + 2]);
-    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    float q_len;
+    float3 scale = load_scale(scales, gid, raw_params);
+    float4 q = load_quat(quats, gid, raw_params, q_len);
 
     float3x3 Rwc = mat3_from_rowmajor(rwc);
     float3 twc_v = float3(twc[0], twc[1], twc[2]);
@@ -126,6 +145,7 @@ kernel void project_backward(
     constant float& img_height,
     constant float& near,
     constant float& eps2d,
+    constant int& raw_params,           // as in project_forward
     device const float* valid_in,       // (N,) from forward
     device const float* d_means2d,       // (N,2)
     device const float* d_conics,         // (N,3) a,b,c
@@ -145,8 +165,9 @@ kernel void project_backward(
 
     // ---- Recompute the forward pass (see project_forward) ----
     float3 mean = float3(means[gid * 3 + 0], means[gid * 3 + 1], means[gid * 3 + 2]);
-    float3 scale = float3(scales[gid * 3 + 0], scales[gid * 3 + 1], scales[gid * 3 + 2]);
-    float4 q = float4(quats[gid * 4 + 0], quats[gid * 4 + 1], quats[gid * 4 + 2], quats[gid * 4 + 3]);
+    float q_len;
+    float3 scale = load_scale(scales, gid, raw_params);
+    float4 q = load_quat(quats, gid, raw_params, q_len);
 
     float3x3 Rwc = mat3_from_rowmajor(rwc);
     float3 twc_v = float3(twc[0], twc[1], twc[2]);
@@ -270,14 +291,22 @@ kernel void project_backward(
     float3x3 D_M = (D_world + transpose(D_world)) * M;
 
     // ---- M columns = Rq columns * scale backward ----
-    d_scales[gid * 3 + 0] = dot(D_M[0], Rq[0]);
-    d_scales[gid * 3 + 1] = dot(D_M[1], Rq[1]);
-    d_scales[gid * 3 + 2] = dot(D_M[2], Rq[2]);
+    float3 d_scale = float3(dot(D_M[0], Rq[0]), dot(D_M[1], Rq[1]), dot(D_M[2], Rq[2]));
+    // scale = exp(raw_scale): d raw = d scale * scale.
+    if (raw_params) d_scale *= scale;
+    d_scales[gid * 3 + 0] = d_scale.x;
+    d_scales[gid * 3 + 1] = d_scale.y;
+    d_scales[gid * 3 + 2] = d_scale.z;
 
     float3x3 D_Rq = float3x3(D_M[0] * scale.x, D_M[1] * scale.y, D_M[2] * scale.z);
 
     // ---- Rq(quat) backward ----
     float4 d_q = quat_to_rotmat_backward(q, D_Rq);
+    // q = raw / max(|raw|, 1e-8), as SplatModel.quats: project out the
+    // radial part, unless the norm was clamped (then it is a constant).
+    if (raw_params) {
+        d_q = q_len > 1e-8 ? (d_q - q * dot(q, d_q)) / q_len : d_q / 1e-8;
+    }
     d_quats[gid * 4 + 0] = d_q.x;
     d_quats[gid * 4 + 1] = d_q.y;
     d_quats[gid * 4 + 2] = d_q.z;

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group). Plain 3DGS rendering and a fixed densification threshold by
   default: 33.06 PSNR / 0.9687 SSIM / 0.0382 LPIPS averaged over the 8
   scenes, against 33.31 PSNR for the 3DGS paper.
+- `examples/profile_step.py`: times every stage of a training step on a
+  trained model (forward and backward per pipeline stage, optimizer,
+  strategy), against the un-instrumented step, with tile-list counters.
 - `metalsplat.strategy`: densification as swappable strategies.
   `DefaultStrategy` is the existing 3DGS adaptive density control (split,
   clone, prune, opacity reset); `MCMCStrategy` is 3DGS-MCMC (fixed budget,
@@ -43,6 +46,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   map is the same as before, not merely close. 800x800: loss forward +
   backward 4.0 -> 1.4 ms, a lego training step 33.7 -> 31.2 ms. Windows
   wider than 11 pixels keep the four-pass kernels.
+- The renderers colour gaussians and activate their scales and
+  quaternions inside the Metal kernels. `metalsplat.ops.sh.sh_colors`
+  computes `max(eval_sh(sh, normalize(means - camera)) + 0.5, 0)` in one
+  kernel each way (it replaces ~10 PyTorch ops, and its backward writes
+  coalesced gradients instead of three strided passes), and the
+  projection kernels take `raw_scales`/`raw_quats` directly
+  (`project_raw_gaussians`, `project_gaussians_2dgs(raw_params=True)`).
+  Lego, 245k gaussians, 800x800: SH colour forward+backward 4.8 -> 2.2
+  ms, a training step 33.6 -> 29.4 ms. 2DGS render forward+backward
+  55.4 -> 50.9 ms.
+- Faster rasterizer backward and forward, for 3DGS and 2DGS, with the
+  same output. The backward skips the SIMD-group reductions and atomics
+  for a gaussian none of the group's pixels composited, and starts each
+  tile at its deepest last contributor rather than at the end of its
+  list. The forward stages gaussians through threadgroup memory and stops
+  a tile once all its pixels have saturated. Lego, 245k gaussians,
+  800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
+  training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
+- `MCMCStrategy`'s position noise runs as one fused Metal kernel on MPS
+  (`metalsplat.strategy.perturb_positions`), drawing its own normals from
+  a seed taken from torch's generator: 7.4 -> 0.09 ms per step at 245k
+  gaussians, a 16% faster MCMC step (lego, 800x800). Same distribution,
+  different random stream from `torch.randn`. CPU keeps the PyTorch path.
 
 ### Fixed
 

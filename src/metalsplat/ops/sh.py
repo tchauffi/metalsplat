@@ -103,3 +103,61 @@ def eval_sh(
             f"(degree {stored_degree})"
         )
     return EvalSH.apply(sh_coeffs, dirs, active_degree)
+
+
+class _SHColors(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, sh_coeffs, means, cam_position, active_degree):
+        n, num_coeffs = sh_coeffs.shape[:2]
+        sh_c, means_c = sh_coeffs.contiguous(), means.contiguous()
+        cam = cam_position.contiguous()
+        out = torch.empty(n, 3, device=sh_c.device, dtype=torch.float32)
+        if n > 0:
+            load_kernel("sh").sh_colors_forward(
+                sh_c, means_c, cam, int(active_degree), int(num_coeffs), out, threads=n
+            )
+        ctx.save_for_backward(sh_c, means_c, cam)
+        ctx.active_degree = active_degree
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_color):
+        sh_c, means_c, cam = ctx.saved_tensors
+        n, num_coeffs = sh_c.shape[:2]
+        # The kernel writes every entry of both, so no zero fill.
+        d_sh = torch.empty_like(sh_c)
+        d_means = torch.empty_like(means_c)
+        if n > 0:
+            load_kernel("sh").sh_colors_backward(
+                sh_c, means_c, grad_color.contiguous(), cam,
+                int(ctx.active_degree), int(num_coeffs), d_sh, d_means, threads=n,
+            )  # fmt: skip
+        return d_sh, d_means, None, None
+
+
+def sh_colors(
+    sh_coeffs: torch.Tensor,
+    means: torch.Tensor,
+    cam_position: torch.Tensor,
+    active_degree: int,
+) -> torch.Tensor:
+    """View-dependent colour of each gaussian seen from `cam_position`:
+    `max(eval_sh(sh_coeffs, normalize(means - cam_position)) + 0.5, 0)`,
+    the way the renderers colour gaussians, fused into one kernel each way.
+
+    sh_coeffs: (N, K, 3); means: (N, 3); cam_position: (3,) -> (N, 3).
+    Gradients flow to `sh_coeffs` and `means` (through the view direction).
+    """
+    require_mps("sh_coeffs", sh_coeffs.device)
+    n = sh_coeffs.shape[0]
+    check_float32("sh_coeffs", sh_coeffs, (n, sh_coeffs.shape[1], 3), sh_coeffs.device)
+    check_float32("means", means, (n, 3), sh_coeffs.device)
+    check_float32("cam_position", cam_position, (3,), sh_coeffs.device)
+    stored_degree = buffer_sh_degree(sh_coeffs.shape[1])
+    if not 0 <= active_degree <= stored_degree:
+        raise ValueError(
+            f"active_degree={active_degree} needs {num_sh_coeffs(active_degree)} "
+            f"coefficients per channel, but sh_coeffs holds {sh_coeffs.shape[1]} "
+            f"(degree {stored_degree})"
+        )
+    return _SHColors.apply(sh_coeffs, means, cam_position, active_degree)

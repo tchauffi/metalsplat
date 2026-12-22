@@ -32,6 +32,7 @@ class Project2DGSGaussians(torch.autograd.Function):
         img_height: int,
         near: float,
         filter_size: float,
+        raw_params: bool = False,
     ):
         n = means.shape[0]
         device = means.device
@@ -65,6 +66,7 @@ class Project2DGSGaussians(torch.autograd.Function):
                 float(img_height),
                 float(near),
                 float(filter_size),
+                int(raw_params),
                 means2d,
                 depths,
                 rects,
@@ -77,6 +79,7 @@ class Project2DGSGaussians(torch.autograd.Function):
         ctx.save_for_backward(means_c, scales_c, quats_c, rwc_flat, twc, valid)
         ctx.fx, ctx.fy, ctx.cx, ctx.cy = fx, fy, cx, cy
         ctx.near = near
+        ctx.raw_params = raw_params
         ctx.n = n
         # Structural: tile-binning rectangles and a 0/1 flag.
         ctx.mark_non_differentiable(rects, valid)
@@ -96,9 +99,10 @@ class Project2DGSGaussians(torch.autograd.Function):
         n = ctx.n
         device = means.device
 
-        d_means = torch.zeros(n, 3, device=device, dtype=torch.float32)
-        d_scales = torch.zeros(n, 2, device=device, dtype=torch.float32)
-        d_quats = torch.zeros(n, 4, device=device, dtype=torch.float32)
+        # The kernel writes every entry (zeros for culled splats).
+        d_means = torch.empty(n, 3, device=device, dtype=torch.float32)
+        d_scales = torch.empty(n, 2, device=device, dtype=torch.float32)
+        d_quats = torch.empty(n, 4, device=device, dtype=torch.float32)
 
         if n > 0:
             lib = load_kernel("project_2dgs")
@@ -113,6 +117,7 @@ class Project2DGSGaussians(torch.autograd.Function):
                 float(ctx.cx),
                 float(ctx.cy),
                 float(ctx.near),
+                int(ctx.raw_params),
                 valid,
                 grad_means2d.contiguous(),
                 grad_depths.contiguous(),
@@ -124,7 +129,7 @@ class Project2DGSGaussians(torch.autograd.Function):
                 threads=n,
             )
 
-        return (d_means, d_scales, d_quats) + (None,) * 11
+        return (d_means, d_scales, d_quats) + (None,) * 12
 
 
 def project_gaussians_2dgs(
@@ -142,6 +147,7 @@ def project_gaussians_2dgs(
     near: float = 0.2,
     filter_size: float = DEFAULT_FILTER_SIZE,
     opacities: torch.Tensor | None = None,
+    raw_params: bool = False,
 ):
     """Project 2D gaussian splats to 2D screen space using the Metal kernels.
 
@@ -151,7 +157,9 @@ def project_gaussians_2dgs(
     where that splat's alpha actually clears the rasterizer's cutoff;
     without it every rectangle is sized for full opacity. `filter_size`
     must be the one the rasterizer uses, since its screen-space filter
-    widens every footprint.
+    widens every footprint. With `raw_params`, `scales` and `quats` are a
+    Gaussian2DModel's raw_scales and raw_quats: the kernels apply its
+    activations (exp, normalise) and return gradients for the raw tensors.
     """
     device = means.device
     n = means.shape[0]
@@ -181,4 +189,5 @@ def project_gaussians_2dgs(
         img_height,
         near,
         filter_size,
+        raw_params,
     )

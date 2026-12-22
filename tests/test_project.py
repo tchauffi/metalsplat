@@ -421,3 +421,44 @@ def test_compensation_backward_matches_reference(n):
     assert torch.allclose(means_mps.grad.cpu(), means_ref.grad, atol=2e-3, rtol=2e-2)
     assert torch.allclose(scales_mps.grad.cpu(), scales_ref.grad, atol=2e-3, rtol=2e-2)
     assert torch.allclose(quats_mps.grad.cpu(), quats_ref.grad, atol=2e-3, rtol=2e-2)
+
+
+def test_raw_parameters_match_projecting_the_activated_ones():
+    """project_raw_gaussians applies SplatModel's activations in the kernels:
+    same outputs as project_gaussians on model.scales/.quats, and the same
+    gradients for the raw tensors as autograd through those activations."""
+    from metalsplat.gaussians import GaussianModel
+    from metalsplat.ops.project import project_gaussians, project_raw_gaussians
+
+    torch.manual_seed(0)
+    model = GaussianModel.random(n=4000, bound=1.0, device="mps")
+    with torch.no_grad():  # unnormalised quaternions, varied scales
+        model.raw_quats.mul_(torch.rand(4000, 1, device="mps") * 3 + 0.2)
+        model.raw_scales.add_(torch.randn(4000, 3, device="mps") * 0.5)
+    R = torch.eye(3, device="mps")
+    t = torch.tensor([0.0, 0.0, 4.0], device="mps")
+    args = (R, t, 60.0, 60.0, 32.0, 32.0, 64, 64)
+
+    def run(fn, scales, quats):
+        for p in model.parameters():
+            p.grad = None
+        out = fn(model.means, scales, quats, *args)
+        g = torch.Generator(device="cpu").manual_seed(1)
+        loss = sum(
+            (o * torch.randn(o.shape, generator=g).to("mps")).sum()
+            for o in (out[0], out[2], out[5])
+        )
+        loss.backward()
+        torch.mps.synchronize()
+        grads = [model.means.grad, model.raw_scales.grad, model.raw_quats.grad]
+        return [o.detach().cpu() for o in out], [x.cpu() for x in grads]
+
+    want_out, want_grads = run(project_gaussians, model.scales, model.quats)
+    got_out, got_grads = run(project_raw_gaussians, model.raw_scales, model.raw_quats)
+    assert want_out[4].sum() > 100  # enough gaussians are on screen
+    for got, want in zip(got_out, want_out):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    for name, got, want in zip(
+        ("means", "raw_scales", "raw_quats"), got_grads, want_grads
+    ):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-6, msg=name)

@@ -198,6 +198,27 @@ ablations on these scenes:
 The views 3DGS does worst on in lego (`r_2`-`r_12`, ~25 dB) show a sharp
 specular highlight that degree-3 SH under an L1 loss does not fit.
 
+### Where a training step's time goes
+
+`examples/profile_step.py` times every stage of one training step on a
+trained model: forward and backward of each pipeline stage, the optimizer
+and the strategy's work. Lego, 245k gaussians, 800x800, default strategy:
+
+| Stage | ms | Share |
+|---|---|---|
+| rasterize, backward | 12.4 | 35% |
+| rasterize, forward | 4.0 | 11% |
+| SH colour, backward | 3.4 | 9% |
+| optimizer (fused Adam) | 3.2 | 9% |
+| tile binning + sort | 3.1 | 9% |
+| loss (L1 + SSIM), forward and backward | 4.3 | 12% |
+| everything else | 5.3 | 15% |
+| **sum (synchronised) / whole step** | **35.6 / 32.5** | |
+
+Pixels stop compositing before the end of their tile's list: their last
+contributors reach 84% of it on average, so a backward that stops there
+walks 16% less. Run it with the GPU otherwise idle.
+
 ## Architecture
 
 Pipeline: `GaussianModel + Camera -> project -> tile-bin/sort -> rasterize -> image`,

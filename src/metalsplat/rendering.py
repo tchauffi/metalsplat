@@ -10,10 +10,11 @@ from metalsplat.camera import Camera
 from metalsplat.filter3d import apply_3d_filter
 from metalsplat.gaussians import GaussianModel
 from metalsplat.gaussians_2dgs import Gaussian2DModel
-from metalsplat.ops.project import project_gaussians
+from metalsplat.ops.project import project_gaussians, project_raw_gaussians
 from metalsplat.ops.project_2dgs import project_gaussians_2dgs
 from metalsplat.ops.rasterize import rasterize_gaussians
 from metalsplat.ops.rasterize_2dgs import rasterize_gaussians_2dgs
+from metalsplat.ops.sh import sh_colors
 from metalsplat.ops.tiling import DEFAULT_TILE_SIZE
 from metalsplat.reference.rasterize_2dgs_ref import DEFAULT_FILTER_SIZE
 
@@ -88,15 +89,19 @@ def render(
     changes, and keep it consistent between training and rendering -- a
     model trained with it expects to be rendered with it.
     """
-    scales = model.scales
     opacities = model.opacities
-    if filter_3d is not None:
-        scales, opacities = apply_3d_filter(scales, opacities, filter_3d)
+    if filter_3d is None:
+        # The kernels activate the raw scales and quaternions themselves.
+        project = project_raw_gaussians
+        scales, quats = model.raw_scales, model.raw_quats
+    else:
+        scales, opacities = apply_3d_filter(model.scales, opacities, filter_3d)
+        project, quats = project_gaussians, model.quats
 
-    means2d, depths, conics, radii, valid, compensation = project_gaussians(
+    means2d, depths, conics, radii, valid, compensation = project(
         model.means,
         scales,
-        model.quats,
+        quats,
         camera.R_wc,
         camera.t_wc,
         camera.fx,
@@ -135,8 +140,12 @@ def render(
     if model.sh_degree == 0:
         colors = model.colors
     else:
-        view_dirs = torch.nn.functional.normalize(model.means - camera.position, dim=-1)
-        colors = model.colors_from_view(view_dirs)
+        colors = sh_colors(
+            model.raw_sh,
+            model.means,
+            camera.position.to(model.means),
+            model.active_sh_degree,
+        )
 
     result = rasterize_gaussians(
         means2d,
@@ -235,8 +244,8 @@ def render_2dgs(
     opacities = model.opacities
     means2d, depths, rects, valid, transform, normal = project_gaussians_2dgs(
         model.means,
-        model.scales,
-        model.quats,
+        model.raw_scales,
+        model.raw_quats,
         camera.R_wc,
         camera.t_wc,
         camera.fx,
@@ -250,6 +259,7 @@ def render_2dgs(
         # Opacity-aware tile bounds, as 3DGS's binning does: a faint splat's
         # alpha clears the cutoff over a much smaller area.
         opacities=opacities.detach(),
+        raw_params=True,  # the kernels activate scales and quaternions
     )
     if return_aux and means2d.requires_grad:
         means2d.retain_grad()
@@ -257,8 +267,12 @@ def render_2dgs(
     if model.sh_degree == 0:
         colors = model.colors
     else:
-        view_dirs = torch.nn.functional.normalize(model.means - camera.position, dim=-1)
-        colors = model.colors_from_view(view_dirs)
+        colors = sh_colors(
+            model.raw_sh,
+            model.means,
+            camera.position.to(model.means),
+            model.active_sh_degree,
+        )
 
     image, depth, out_normal, distortion, final_T = rasterize_gaussians_2dgs(
         means2d,
