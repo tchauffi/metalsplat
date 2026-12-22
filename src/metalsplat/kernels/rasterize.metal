@@ -129,8 +129,8 @@ kernel void rasterize_forward(
 //  1. Atomics. Every contributing (pixel, gaussian) pair used to issue 11
 //     global atomic adds, and a 16x16 tile means 256 threads hammering the
 //     same gaussian's gradient slots. Now each SIMD group reduces its 32
-//     lanes with simd_sum and one lane issues the atomic, cutting atomic
-//     traffic by up to 32x.
+//     lanes with simd_sum, and the tile's groups merge theirs (below), so
+//     each gaussian gets one set of atomics per tile.
 //  2. Loads. All 256 threads used to read the same gaussian's mean, conic,
 //     opacity and colour from device memory. They are now staged once into
 //     threadgroup memory per batch.
@@ -140,7 +140,44 @@ kernel void rasterize_forward(
 // the walk starts at the tile's deepest last contributor rather than the
 // end of its list (nothing behind it touched any pixel), and a SIMD group
 // skips its reductions for a gaussian none of its lanes composited.
-#define BACKWARD_BATCH 256
+//
+// The tile's SIMD groups then merge their sums in threadgroup memory, so a
+// gaussian gets one set of atomics per tile rather than one per group. The
+// partial sums take MERGED_GROUPS * 40 bytes per gaussian of a batch, hence
+// the small batch: 48 was fastest (256 without merging, 32, 64 and 80 were
+// slower), as less threadgroup memory lets more tiles run at once. Tiles
+// with more groups than that (tile_size > 16) skip the merge.
+#define BACKWARD_BATCH 48
+#define MERGED_GROUPS 8
+
+struct SplatGrad {
+    packed_float3 color;
+    float opacity;
+    packed_float3 conic;
+    packed_float2 mean;
+    float abs;  // sum of |per-pixel contribution|
+};
+
+inline void add_splat_grad(SplatGrad g, int gid,
+                           device atomic_float* d_means2d,
+                           device atomic_float* d_conics,
+                           device atomic_float* d_opacities,
+                           device atomic_float* d_colors,
+                           device atomic_float* d_means2d_abs)
+{
+    bool nonzero = any(float3(g.color) != 0.0) || g.opacity != 0.0
+                || any(float3(g.conic) != 0.0) || any(float2(g.mean) != 0.0)
+                || g.abs != 0.0;
+    if (!nonzero) return;
+    for (int c = 0; c < 3; ++c) {
+        atomic_fetch_add_explicit(&d_colors[gid * 3 + c], g.color[c], memory_order_relaxed);
+        atomic_fetch_add_explicit(&d_conics[gid * 3 + c], g.conic[c], memory_order_relaxed);
+    }
+    for (int c = 0; c < 2; ++c)
+        atomic_fetch_add_explicit(&d_means2d[gid * 2 + c], g.mean[c], memory_order_relaxed);
+    atomic_fetch_add_explicit(&d_opacities[gid], g.opacity, memory_order_relaxed);
+    atomic_fetch_add_explicit(&d_means2d_abs[gid], g.abs, memory_order_relaxed);
+}
 
 kernel void rasterize_backward(
     device const float* means2d,             // (N,2)
@@ -165,9 +202,13 @@ kernel void rasterize_backward(
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint2 local_pos [[thread_position_in_threadgroup]],
     uint local_idx [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint num_groups [[simdgroups_per_threadgroup]])
 {
     threadgroup atomic_int tile_last;
+    threadgroup SplatGrad partial[MERGED_GROUPS][BACKWARD_BATCH];
+    threadgroup bool touched[MERGED_GROUPS][BACKWARD_BATCH];
     threadgroup float2 sh_mean[BACKWARD_BATCH];
     threadgroup float3 sh_conic[BACKWARD_BATCH];
     threadgroup float sh_opacity[BACKWARD_BATCH];
@@ -194,6 +235,8 @@ kernel void rasterize_backward(
         : float3(0.0);
     float T = active ? final_T[pixel_idx] : 0.0;
     float3 A = float3(background[0], background[1], background[2]);  // suffix colour, starts at A_k = background
+
+    bool merge = num_groups <= MERGED_GROUPS;
 
     // The deepest last contributor of any pixel in the tile: the list
     // behind it contributed to no pixel. -1 if none did (background tile).
@@ -274,40 +317,38 @@ kernel void rasterize_backward(
                 }
             }
 
-            // One atomic per SIMD group instead of one per contributing pixel.
-            // simd_any is uniform across the group, so the simd_sums inside
-            // are still reached by every lane or by none.
-            if (!simd_any(composited)) continue;
-            float r_col_x = simd_sum(g_color.x);
-            float r_col_y = simd_sum(g_color.y);
-            float r_col_z = simd_sum(g_color.z);
-            float r_op = simd_sum(g_opacity);
-            float r_con_x = simd_sum(g_conic.x);
-            float r_con_y = simd_sum(g_conic.y);
-            float r_con_z = simd_sum(g_conic.z);
-            float r_mean_x = simd_sum(g_mean.x);
-            float r_mean_y = simd_sum(g_mean.y);
-            float r_abs = simd_sum(g_abs);
-
+            // simd_any is uniform across the group, so the simd_sums below
+            // it are still reached by every lane or by none.
+            bool any_lane = simd_any(composited);
+            if (merge && lane == 0) touched[group][j] = any_lane;
+            if (!any_lane) continue;
+            SplatGrad sum;
+            sum.color = packed_float3(simd_sum(g_color));
+            sum.opacity = simd_sum(g_opacity);
+            sum.conic = packed_float3(simd_sum(g_conic));
+            sum.mean = packed_float2(simd_sum(g_mean));
+            sum.abs = simd_sum(g_abs);
             if (lane == 0) {
-                bool any = (r_col_x != 0.0) || (r_col_y != 0.0) || (r_col_z != 0.0)
-                        || (r_op != 0.0) || (r_con_x != 0.0) || (r_con_y != 0.0)
-                        || (r_con_z != 0.0) || (r_mean_x != 0.0) || (r_mean_y != 0.0)
-                        || (r_abs != 0.0);
-                if (any) {
-                    int gid = sh_gid[j];
-                    atomic_fetch_add_explicit(&d_colors[gid * 3 + 0], r_col_x, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_colors[gid * 3 + 1], r_col_y, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_colors[gid * 3 + 2], r_col_z, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_opacities[gid], r_op, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_conics[gid * 3 + 0], r_con_x, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_conics[gid * 3 + 1], r_con_y, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_conics[gid * 3 + 2], r_con_z, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_means2d[gid * 2 + 0], r_mean_x, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_means2d[gid * 2 + 1], r_mean_y, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&d_means2d_abs[gid], r_abs, memory_order_relaxed);
-                }
+                if (merge) partial[group][j] = sum;
+                else add_splat_grad(sum, sh_gid[j], d_means2d, d_conics,
+                                    d_opacities, d_colors, d_means2d_abs);
             }
+        }
+        if (!merge) continue;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = int(local_idx); j < count; j += tile_size * tile_size) {
+            SplatGrad sum = {packed_float3(0.0), 0.0, packed_float3(0.0), packed_float2(0.0), 0.0};
+            for (uint q = 0; q < num_groups; ++q) {
+                if (!touched[q][j]) continue;
+                sum.color += partial[q][j].color;
+                sum.opacity += partial[q][j].opacity;
+                sum.conic += partial[q][j].conic;
+                sum.mean += partial[q][j].mean;
+                sum.abs += partial[q][j].abs;
+            }
+            add_splat_grad(sum, sh_gid[j], d_means2d, d_conics, d_opacities,
+                           d_colors, d_means2d_abs);
         }
     }
 }

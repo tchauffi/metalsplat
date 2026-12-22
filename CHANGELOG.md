@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tile once all its pixels have saturated. Lego, 245k gaussians,
   800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
   training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
+- The 3DGS rasterizer backward writes each gaussian's gradient once per
+  tile instead of once per SIMD group: the groups' partial sums are merged
+  in threadgroup memory first. Same gradients up to rounding. Lego (245k
+  gaussians, 800x800): backward 7.5 -> 6.1 ms, a training step 18.5 ->
+  17.2 ms; garden (328k, 648x420): 3.9 -> 3.2 ms and 12.5 -> 11.7 ms.
 - `GaussianTrainingState.record_visibility` no longer makes the CPU wait
   for the GPU every step, and one kernel replaces the gathers and
   `searchsorted` after the tile sort: a training step 19.7 -> 19.0 ms on
