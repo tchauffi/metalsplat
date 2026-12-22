@@ -38,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lego run trains 2.2x faster (42.8 -> 19.8 min) at the same test quality.
   `ssim(fused=False)`, `gaussian_splatting_loss(fused_ssim=False)` and
   `SparseAdam(fused=False)` select the previous PyTorch implementations.
+- SSIM and the training loss's L1 term run as one tiled Metal kernel
+  each way (`metalsplat.ops.ssim.fused_ssim_and_l1`, used by
+  `gaussian_splatting_loss` and `ssim`). Each 16x16 tile and its halo is
+  loaded into threadgroup memory once per channel and blurred there,
+  replacing four SSIM passes over device memory plus the L1 ops. The SSIM
+  map is the same as before, not merely close. 800x800: loss forward +
+  backward 4.0 -> 1.4 ms, a lego training step 33.7 -> 31.2 ms. Windows
+  wider than 11 pixels keep the four-pass kernels.
 - The renderers colour gaussians and activate their scales and
   quaternions inside the Metal kernels. `metalsplat.ops.sh.sh_colors`
   computes `max(eval_sh(sh, normalize(means - camera)) + 0.5, 0)` in one

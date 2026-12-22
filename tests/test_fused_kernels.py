@@ -131,3 +131,61 @@ def test_fused_sparse_adam_leaves_invisible_rows_untouched():
             opt.state[p]["exp_avg"][~visible], torch.zeros_like(b[~visible])
         )
         assert not torch.equal(p[visible], b[visible])
+
+
+@pytest.mark.parametrize("shape", [(800, 800, 3), (37, 53, 3), (5, 7, 1)])
+def test_fused_training_loss_matches_torch(shape):
+    """gaussian_splatting_loss computes SSIM and L1 in one tiled kernel each
+    way on MPS: same value and pred gradient as the PyTorch version."""
+    from metalsplat.losses import gaussian_splatting_loss
+
+    g = torch.Generator().manual_seed(sum(shape))
+    target = torch.rand(*shape, generator=g)
+    # A render close to the target, with exact ties so L1's sign(0) is hit.
+    pred = (target + torch.randn(*shape, generator=g) * 0.05).clamp(0, 1)
+    pred[: shape[0] // 3] = target[: shape[0] // 3]
+
+    def run(p, t, fused):
+        p = p.clone().requires_grad_()
+        loss = gaussian_splatting_loss(p, t, fused_ssim=fused)
+        loss.backward()
+        return loss.detach().cpu(), p.grad.cpu()
+
+    want = run(pred.to("mps"), target.to("mps"), False)
+    got = run(pred.to("mps"), target.to("mps"), True)
+    torch.testing.assert_close(got[0], want[0], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(got[1], want[1], rtol=1e-4, atol=1e-9)
+
+
+def test_fused_ssim_and_l1_each_alone():
+    """Using only one of the two outputs: the other's gradient is zero."""
+    from metalsplat.ops.ssim import fused_ssim_and_l1
+
+    g = torch.Generator().manual_seed(0)
+    pred = torch.rand(40, 30, 3, generator=g).to("mps")
+    target = torch.rand(40, 30, 3, generator=g).to("mps")
+    for k, want_fn in (
+        (0, lambda p: _ssim_torch(p, target)),
+        (1, lambda p: (p - target).abs().mean()),
+    ):
+        p = pred.clone().requires_grad_()
+        fused_ssim_and_l1(p, target)[k].backward()
+        q = pred.clone().requires_grad_()
+        want_fn(q).backward()
+        torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-8)
+
+
+def test_tiled_ssim_matches_the_four_pass_kernels():
+    """The tiled kernel adds the same terms in the same order per pixel, so
+    its value equals the four-pass kernels' up to the mean's summation."""
+    from metalsplat.ops.ssim import FusedSSIM, fused_ssim
+
+    g = torch.Generator().manual_seed(2)
+    pred = torch.rand(123, 97, 3, generator=g).to("mps").requires_grad_()
+    target = torch.rand(123, 97, 3, generator=g).to("mps")
+    old = FusedSSIM.apply(pred, target, 11, 1.5)
+    (d_old,) = torch.autograd.grad(old, pred)
+    new = fused_ssim(pred, target)
+    (d_new,) = torch.autograd.grad(new, pred)
+    torch.testing.assert_close(new, old, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(d_new, d_old, rtol=1e-5, atol=1e-10)

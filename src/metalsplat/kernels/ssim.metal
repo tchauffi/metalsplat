@@ -177,3 +177,204 @@ kernel void ssim_backward_v(
         d_x[o] = s * (a + 2.0 * x[o] * b + y[o] * d);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tiled SSIM + L1: what the training loss needs, in one kernel each way.
+//
+// The kernels above make four passes over (H, W, C) images and round-trip
+// a 5-plane moments buffer, a 3-plane partials buffer and its blurred copy
+// through device memory. These load a 16x16 tile and its halo into
+// threadgroup memory once per channel and do both blur passes there, so
+// only the 3 partial planes the backward needs reach device memory. The
+// L1 term reads the same pixels, so it comes along: the forward returns
+// per-threadgroup sums of SSIM and |x - y|, the backward the gradient of
+// any weighted sum of the two means.
+//
+// Out-of-image pixels are loaded as 0, which adds exactly the terms the
+// bounds-checked loops above add, in the same order, so the SSIM map is
+// the same, not merely close.
+#define SSIM_TILE 16
+#define SSIM_MAX_RADIUS 5
+#define SSIM_SPAN (SSIM_TILE + 2 * SSIM_MAX_RADIUS)
+
+// The sum of `v` over the threadgroup, valid in thread 0.
+inline float threadgroup_sum(float v, threadgroup float* scratch, uint local_idx,
+                             uint simd_idx, uint lane, uint n_simd)
+{
+    v = simd_sum(v);
+    if (lane == 0) scratch[simd_idx] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0;
+    if (local_idx == 0) {
+        for (uint i = 0; i < n_simd; i++) total += scratch[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+kernel void ssim_l1_forward(
+    device const float* x,         // (H, W, C)
+    device const float* y,         // (H, W, C)
+    device const float* window,    // (2r+1,), r <= SSIM_MAX_RADIUS
+    constant int& H,
+    constant int& W,
+    constant int& C,
+    constant int& radius,
+    constant bool& want_grad,
+    device float* partials,        // (3, H, W, C); untouched unless want_grad
+    device float* tile_sums,       // (num_tiles, 2): sum of SSIM, sum of |x - y|
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tg_count [[threadgroups_per_grid]],
+    uint2 local_pos [[thread_position_in_threadgroup]],
+    uint local_idx [[thread_index_in_threadgroup]],
+    uint simd_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint n_simd [[simdgroups_per_threadgroup]])
+{
+    threadgroup float sx[SSIM_SPAN * SSIM_SPAN];
+    threadgroup float sy[SSIM_SPAN * SSIM_SPAN];
+    threadgroup float hm[5][SSIM_SPAN * SSIM_TILE];  // horizontal pass, 5 moments
+    threadgroup float scratch[32];
+
+    int r = radius, span = SSIM_TILE + 2 * r;
+    int x0 = int(tg_pos.x) * SSIM_TILE, y0 = int(tg_pos.y) * SSIM_TILE;
+    int px = x0 + int(local_pos.x), py = y0 + int(local_pos.y);
+    bool inside = px < W && py < H;
+    int plane = H * W * C;
+    uint n_threads = SSIM_TILE * SSIM_TILE;
+    float ssim_sum = 0.0, l1_sum = 0.0;
+
+    for (int c = 0; c < C; c++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = local_idx; i < uint(span * span); i += n_threads) {
+            int gy = y0 - r + int(i) / span, gx = x0 - r + int(i) % span;
+            bool in = gx >= 0 && gx < W && gy >= 0 && gy < H;
+            int idx = (gy * W + gx) * C + c;
+            sx[i] = in ? x[idx] : 0.0;
+            sy[i] = in ? y[idx] : 0.0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = local_idx; i < uint(span * SSIM_TILE); i += n_threads) {
+            int row = int(i) / SSIM_TILE, col = int(i) % SSIM_TILE;
+            float s_x = 0, s_y = 0, s_xx = 0, s_yy = 0, s_xy = 0;
+            for (int k = -r; k <= r; k++) {
+                float g = window[k + r];
+                int j = row * span + col + r + k;
+                float xv = sx[j], yv = sy[j];
+                s_x += g * xv;
+                s_y += g * yv;
+                s_xx += g * xv * xv;
+                s_yy += g * yv * yv;
+                s_xy += g * xv * yv;
+            }
+            hm[0][i] = s_x; hm[1][i] = s_y; hm[2][i] = s_xx; hm[3][i] = s_yy; hm[4][i] = s_xy;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!inside) continue;
+
+        float mx = 0, my = 0, exx = 0, eyy = 0, exy = 0;
+        for (int k = -r; k <= r; k++) {
+            float g = window[k + r];
+            int j = (int(local_pos.y) + r + k) * SSIM_TILE + int(local_pos.x);
+            mx += g * hm[0][j];
+            my += g * hm[1][j];
+            exx += g * hm[2][j];
+            eyy += g * hm[3][j];
+            exy += g * hm[4][j];
+        }
+        float mx2 = mx * mx, my2 = my * my, mxy = mx * my;
+        float sxx = exx - mx2, syy = eyy - my2, sxy = exy - mxy;
+        float A = 2.0 * mxy + SSIM_C1;
+        float B = 2.0 * sxy + SSIM_C2;
+        float Cd = mx2 + my2 + SSIM_C1;
+        float D = sxx + syy + SSIM_C2;
+        float S = (A * B) / (Cd * D);
+        ssim_sum += S;
+        int centre = (int(local_pos.y) + r) * span + int(local_pos.x) + r;
+        l1_sum += abs(sx[centre] - sy[centre]);
+        if (want_grad) {
+            float inv_cd = 1.0 / (Cd * D);
+            int o = (py * W + px) * C + c;
+            partials[0 * plane + o] = 2.0 * my * (B - A) * inv_cd - 2.0 * mx * S / Cd + 2.0 * mx * S / D;
+            partials[1 * plane + o] = -S / D;
+            partials[2 * plane + o] = 2.0 * A * inv_cd;
+        }
+    }
+
+    float ssim_total = threadgroup_sum(ssim_sum, scratch, local_idx, simd_idx, lane, n_simd);
+    float l1_total = threadgroup_sum(l1_sum, scratch, local_idx, simd_idx, lane, n_simd);
+    if (local_idx == 0) {
+        uint t = tg_pos.y * tg_count.x + tg_pos.x;
+        tile_sums[t * 2 + 0] = ssim_total;
+        tile_sums[t * 2 + 1] = l1_total;
+    }
+}
+
+// d/dx of  scales[0] * sum(SSIM map) + scales[1] * sum |x - y|:
+//   scales[0] * (G*P0 + 2x G*P1 + y G*P2) + scales[1] * sign(x - y)
+// with P the forward's partials (see the header comment of this file).
+kernel void ssim_l1_backward(
+    device const float* partials,  // (3, H, W, C)
+    device const float* x,
+    device const float* y,
+    device const float* window,
+    device const float* scales,    // (2,): upstream grads / numel, on device
+    constant int& H,
+    constant int& W,
+    constant int& C,
+    constant int& radius,
+    device float* d_x,             // (H, W, C)
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 local_pos [[thread_position_in_threadgroup]],
+    uint local_idx [[thread_index_in_threadgroup]])
+{
+    threadgroup float sp[3][SSIM_SPAN * SSIM_SPAN];
+    threadgroup float hb[3][SSIM_SPAN * SSIM_TILE];
+
+    int r = radius, span = SSIM_TILE + 2 * r;
+    int x0 = int(tg_pos.x) * SSIM_TILE, y0 = int(tg_pos.y) * SSIM_TILE;
+    int px = x0 + int(local_pos.x), py = y0 + int(local_pos.y);
+    bool inside = px < W && py < H;
+    int plane = H * W * C;
+    uint n_threads = SSIM_TILE * SSIM_TILE;
+    float s_ssim = scales[0], s_l1 = scales[1];
+
+    for (int c = 0; c < C; c++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = local_idx; i < uint(span * span); i += n_threads) {
+            int gy = y0 - r + int(i) / span, gx = x0 - r + int(i) % span;
+            bool in = gx >= 0 && gx < W && gy >= 0 && gy < H;
+            int idx = (gy * W + gx) * C + c;
+            sp[0][i] = in ? partials[0 * plane + idx] : 0.0;
+            sp[1][i] = in ? partials[1 * plane + idx] : 0.0;
+            sp[2][i] = in ? partials[2 * plane + idx] : 0.0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = local_idx; i < uint(span * SSIM_TILE); i += n_threads) {
+            int row = int(i) / SSIM_TILE, col = int(i) % SSIM_TILE;
+            float a = 0, b = 0, d = 0;
+            for (int k = -r; k <= r; k++) {
+                float g = window[k + r];
+                int j = row * span + col + r + k;
+                a += g * sp[0][j];
+                b += g * sp[1][j];
+                d += g * sp[2][j];
+            }
+            hb[0][i] = a; hb[1][i] = b; hb[2][i] = d;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!inside) continue;
+
+        float a = 0, b = 0, d = 0;
+        for (int k = -r; k <= r; k++) {
+            float g = window[k + r];
+            int j = (int(local_pos.y) + r + k) * SSIM_TILE + int(local_pos.x);
+            a += g * hb[0][j];
+            b += g * hb[1][j];
+            d += g * hb[2][j];
+        }
+        int o = (py * W + px) * C + c;
+        float xv = x[o], yv = y[o];
+        d_x[o] = s_ssim * (a + 2.0 * xv * b + yv * d) + s_l1 * sign(xv - yv);
+    }
+}
