@@ -562,3 +562,37 @@ Deliberately out of scope for this pass:
 - Camera lens distortion (only undistorted PINHOLE/SIMPLE_PINHOLE COLMAP
   cameras are supported).
 - Mesh/TSDF extraction from the 2DGS pipeline (see its own section above).
+
+## Acknowledgements
+
+MetalSplat builds on the work of many researchers. Thank you to all of
+them for publishing their methods, code and data:
+
+- [3D Gaussian Splatting](https://arxiv.org/abs/2308.04079) (Kerbl,
+  Kopanas, Leimkühler and Drettakis, 2023): the method this package
+  implements.
+- [2D Gaussian Splatting](https://arxiv.org/abs/2403.17888) (Huang, Yu,
+  Chen, Geiger and Gao, 2024): the 2DGS pipeline.
+- [Mip-Splatting](https://arxiv.org/abs/2311.16493) (Yu, Chen, Huang,
+  Sattler and Geiger, 2024): the 3D smoothing filter and anti-aliasing.
+- [AbsGS](https://arxiv.org/abs/2404.10484) (Ye, Li, Liu, Qiao and Dou,
+  2024): absolute gradients for densification.
+- [3DGS-MCMC](https://arxiv.org/abs/2404.09591) (Kheradmand et al., 2024):
+  `MCMCStrategy`.
+- [Taming 3DGS](https://arxiv.org/abs/2406.15643) (Mallick et al., 2024):
+  updating the higher SH bands less often.
+- [FastGS](https://arxiv.org/abs/2511.04283) (Ren, Wen, Fang and Lu, 2025):
+  `FastGSStrategy`.
+- [Faster-GS](https://arxiv.org/abs/2602.09999) (Hahlbohm, Franke, Eisemann
+  and Magnor, 2026): its analysis of training speed, and Z-ordering.
+- [gsplat](https://arxiv.org/abs/2409.06765) (the Nerfstudio team): the
+  architecture this package mirrors in Metal.
+- [NeRF](https://arxiv.org/abs/2003.08934) (Mildenhall et al., 2020) and
+  [Mip-NeRF 360](https://arxiv.org/abs/2111.12077) (Barron et al., 2022):
+  the synthetic scenes and the garden scene.
+- [COLMAP](https://colmap.github.io) (Schönberger and Frahm, 2016): camera
+  poses and sparse points.
+
+If you use one of these methods through MetalSplat in your research, please
+cite its paper. We hope this package helps more people experiment with
+Gaussian Splatting on their own Mac.
