@@ -180,7 +180,7 @@ uv run --group eval python examples/evaluate_blender.py \
 
 All 8 scenes, 30k steps at 800x800 on an M-series GPU, scored on the 200
 test views each. The training times and frame rates predate most of the
-speedups in 0.4.0: lego now trains in 8 minutes.
+speedups since 0.4.0: lego now trains in 7 minutes.
 
 | Scene | PSNR | SSIM | LPIPS | Gaussians | Train | Render | 3DGS paper PSNR |
 |---|---|---|---|---|---|---|---|
@@ -260,24 +260,23 @@ and pass `sh_rest_grad=optimizer.updates_rest()` to `render`.
 
 `examples/profile_step.py` times every stage of one training step on a
 trained model: forward and backward of each pipeline stage, the optimizer
-and the strategy's work. Lego, 245k gaussians, 800x800, default strategy,
-measured partway through the 0.4.0 speedups (the whole step now takes
-16.6 ms):
+and the strategy's work (`examples/profile_step_2dgs.py` does the same for
+2DGS). Lego, 245k gaussians, 800x800, default strategy, on an M3 Pro:
 
 | Stage | ms | Share |
 |---|---|---|
-| rasterize, backward | 12.4 | 35% |
-| rasterize, forward | 4.0 | 11% |
-| SH colour, backward | 3.4 | 9% |
-| optimizer (fused Adam) | 3.2 | 9% |
-| tile binning + sort | 3.1 | 9% |
-| loss (L1 + SSIM), forward and backward | 4.3 | 12% |
-| everything else | 5.3 | 15% |
-| **sum (synchronised) / whole step** | **35.6 / 32.5** | |
+| rasterize, backward | 4.9 | 27% |
+| optimizer (fused Adam) | 3.2 | 17% |
+| tile binning + sort | 2.5 | 14% |
+| rasterize, forward | 2.3 | 13% |
+| SH colour, forward and backward | 1.9 | 10% |
+| loss (L1 + SSIM), forward and backward | 1.7 | 9% |
+| everything else | 2.0 | 11% |
+| **sum (synchronised) / whole step** | **18.5 / 15.6** | |
 
 Pixels stop compositing before the end of their tile's list: their last
-contributors reach 84% of it on average, so a backward that stops there
-walks 16% less. Run it with the GPU otherwise idle.
+contributors reach 85% of it on average, so a backward that stops there
+walks 15% less. Run it with the GPU otherwise idle.
 
 ## Architecture
 

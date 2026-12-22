@@ -1,6 +1,6 @@
 [project]
 name = "metalsplat"
-version = "0.4.1"
+version = "0.5.0"
 description = "Differentiable 3D Gaussian Splatting for PyTorch on Apple Metal/MPS"
 readme = "README.md"
 license = "MIT"
