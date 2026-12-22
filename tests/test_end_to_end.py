@@ -57,7 +57,7 @@ def test_gradients_flow_end_to_end():
 
 
 def test_forward_only_outputs_do_not_claim_a_gradient():
-    # depth and final_T have no backward; they used to come out with
+    # 3DGS's depth and final_T have no backward; they used to come out with
     # requires_grad=True, so a depth loss silently trained nothing.
     from metalsplat import Gaussian2DModel, render_2dgs
 
@@ -71,8 +71,8 @@ def test_forward_only_outputs_do_not_claim_a_gradient():
 
     model_2d = Gaussian2DModel(model.means.detach().clone())
     aux_2d = render_2dgs(model_2d, camera, return_aux=True)
-    assert aux_2d.depth.requires_grad  # 2DGS depth is genuinely differentiable
-    assert not aux_2d.final_T.requires_grad
+    assert aux_2d.depth.requires_grad  # 2DGS's depth and final_T do have one
+    assert aux_2d.final_T.requires_grad
 
 
 def test_sh_render_and_gradients_flow_end_to_end():

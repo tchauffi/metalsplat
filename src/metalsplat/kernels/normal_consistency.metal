@@ -95,6 +95,7 @@ kernel void normal_consistency_backward(
     device const float* scale,          // (1,) upstream gradient / interior pixels
     device float* d_normal,               // (H,W,3), every entry written
     device float* d_depth,                 // (H,W), every entry written
+    device float* d_alpha,                 // (H,W), likewise; through e = depth / alpha only
     uint2 gid [[thread_position_in_grid]])
 {
     View v = {depth, alpha, intrinsics, width};
@@ -126,4 +127,5 @@ kernel void normal_consistency_backward(
         dd = dot(total, pixel_ray(v, p)) / alpha[i];
     }
     d_depth[i] = dd;
+    d_alpha[i] = alpha[i] > ALPHA_EPS ? -dd * depth[i] / alpha[i] : 0.0;
 }

@@ -399,7 +399,7 @@ kernel void rasterize_2dgs_backward(
     device const float* dist_m2,                          // (H,W), from forward, sum of weight*m*m
     device const int* last_contributor,                    // (H,W), from forward
     device const float* d_out_image,                       // (H,W,3)
-    device const float* d_out_depth,                         // (H,W)
+    device const float* d_out_depth_alpha,                    // (H,W,2) gradients of depth and of 1 - final_T
     device const float* d_out_normal,                         // (H,W,3)
     device const float* d_out_distortion,                      // (H,W)
     device atomic_float* d_means2d,                              // (N,2)
@@ -447,13 +447,15 @@ kernel void rasterize_2dgs_backward(
     float pcx = float(px) + 0.5, pcy = float(py) + 0.5;
 
     float3 d_C = active ? float3(d_out_image[pixel_idx*3+0], d_out_image[pixel_idx*3+1], d_out_image[pixel_idx*3+2]) : float3(0.0);
-    float d_Depth = active ? d_out_depth[pixel_idx] : 0.0;
+    float d_Depth = active ? d_out_depth_alpha[pixel_idx * 2 + 0] : 0.0;
+    float d_Alpha = active ? d_out_depth_alpha[pixel_idx * 2 + 1] : 0.0;
     float3 d_Normal = active ? float3(d_out_normal[pixel_idx*3+0], d_out_normal[pixel_idx*3+1], d_out_normal[pixel_idx*3+2]) : float3(0.0);
     float d_Dist = active ? d_out_distortion[pixel_idx] : 0.0;
 
     float T = active ? final_T[pixel_idx] : 0.0;
     float3 A_color = float3(background[0], background[1], background[2]);
     float A_depth = 0.0;
+    float A_alpha = 0.0;  // 1 - final_T is the same kind of sum, with q_k = 1
     float3 A_normal = float3(0.0);
 
     // Distortion running state: A_run/M1_run/M2_run = prefix moments
@@ -542,7 +544,7 @@ kernel void rasterize_2dgs_backward(
                     float3 normal_g = sh_normal[j];
 
                     float d_alpha_c = dot(T * (color - A_color), d_C);
-                    float d_alpha_z = T * (z_hit - A_depth) * d_Depth;
+                    float d_alpha_z = T * ((z_hit - A_depth) * d_Depth + (1.0 - A_alpha) * d_Alpha);
                     float d_alpha_n = dot(T * (normal_g - A_normal), d_Normal);
 
                     // Distortion runs on normalized depth `m`, so every
@@ -647,6 +649,7 @@ kernel void rasterize_2dgs_backward(
 
                     A_color = alpha * color + (1.0 - alpha) * A_color;
                     A_depth = alpha * z_hit + (1.0 - alpha) * A_depth;
+                    A_alpha = alpha + (1.0 - alpha) * A_alpha;
                     A_normal = alpha * normal_g + (1.0 - alpha) * A_normal;
                     Lsuf = Lsuf + weight * Gsuf;
                     Asuf = Asuf + weight;

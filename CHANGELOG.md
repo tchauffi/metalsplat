@@ -27,6 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2DGS's `normal_consistency_loss` gradient: `render_2dgs`'s `final_T` is now
+  differentiable, so the expected depth `depth / (1 - final_T)` is
+  differentiated in full. It ignored the denominator, which made the loss's
+  gradient 16-50x too large and unrelated in direction to the right one.
+  Garden, 15k steps, loss weight now the paper's 0.05: 25.72 -> 26.52 dB with
+  504k -> 301k gaussians, and the ground's rendered normals 37 -> 4 degrees
+  from flat. A lego run at the paper's weights no longer collapses. Loops that
+  pass `1 - final_T` need no change; retune a normal weight lowered to
+  compensate.
 - `examples/profile_step.py` times the fused SH colour and activation
   kernels that `render()` uses, not the PyTorch ops they replaced.
 - The source distribution is a pax tar archive, the format PyPI will

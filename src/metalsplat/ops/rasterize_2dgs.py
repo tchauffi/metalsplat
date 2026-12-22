@@ -146,9 +146,6 @@ class _Rasterize2DGSImpl(torch.autograd.Function):
         ctx.n = n
         ctx.abs_grad_accum = abs_grad_accum
         ctx.pixel_count_accum = pixel_count_accum
-        # final_T has no backward (see there); marked so it comes out with
-        # requires_grad=False rather than looking differentiable.
-        ctx.mark_non_differentiable(out_final_T)
         return out_image, out_depth, out_normal, out_distortion, out_final_T
 
     @staticmethod
@@ -160,8 +157,9 @@ class _Rasterize2DGSImpl(torch.autograd.Function):
         grad_out_distortion,
         grad_final_T,
     ):
-        # grad_final_T is always zero: final_T is marked non-differentiable
-        # in forward (coverage detection only), same as 3DGS's rasterize.py.
+        # final_T is differentiable, unlike 3DGS's: a loss on the expected depth
+        # divides by the alpha 1 - final_T, and without that half of the
+        # quotient's gradient, moving a surface reads as changing opacities.
         (
             means2d,
             transform,
@@ -228,7 +226,7 @@ class _Rasterize2DGSImpl(torch.autograd.Function):
                 dist_m2,
                 last_contributor,
                 grad_out_image.contiguous(),
-                grad_out_depth.contiguous(),
+                torch.stack([grad_out_depth, -grad_final_T], dim=-1),
                 grad_out_normal.contiguous(),
                 grad_out_distortion.contiguous(),
                 d_means2d,
@@ -311,7 +309,8 @@ def rasterize_gaussians_2dgs(
     `metalsplat.reference.rasterize_2dgs_ref`'s module docstring) -- feed
     `distortion.mean()`-style reductions to `metalsplat.losses.
     distortion_loss`. `final_T` is the per-pixel final transmittance,
-    forward-only, same convention as 3DGS.
+    differentiable here (unlike 3DGS's), since the expected depth is
+    `depth / (1 - final_T)`.
 
     `abs_grad_accum`, if given, is an (N,) tensor that backward()
     atomically adds each gaussian's screen-space AbsGS-style

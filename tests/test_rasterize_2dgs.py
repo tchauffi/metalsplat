@@ -928,3 +928,48 @@ def test_block_culling_keeps_every_contributing_splat(tile_size):
     for k, name in ((0, "means2d"), (1, "transform"), (3, "opacities"), (4, "colors")):
         a, b = got[k].grad.cpu(), want[k].grad.reshape(got[k].shape)
         assert (a - b).norm() <= 1e-2 * b.norm(), name
+
+
+def test_normal_loss_gradient_matches_reference_through_the_expected_depth():
+    """The normal-consistency loss divides depth by 1 - final_T, so its
+    gradient needs final_T's backward too. Without that half it was 16-50x
+    too large on a trained model, in an unrelated direction."""
+    from metalsplat import Camera
+    from metalsplat.losses import _normal_consistency_torch, normal_consistency_loss
+
+    w, h, f, n, near = 40, 27, 40.0, 200, 0.1
+    g = torch.Generator().manual_seed(0)
+    z = torch.rand(n, generator=g) * 2 + 2
+    xy = (torch.rand(n, 2, generator=g) - 0.5) * torch.tensor([1.0, 0.7]) * z[:, None]
+    quats = torch.nn.functional.normalize(torch.randn(n, 4, generator=g), dim=-1)
+    opacities = torch.rand(n, generator=g) * 0.5 + 0.1
+    colors = torch.rand(n, 3, generator=g)
+    proj = project_gaussians_2dgs_ref(
+        torch.cat([xy, z[:, None]], dim=-1), torch.rand(n, 2, generator=g) * 0.3 + 0.05,
+        quats, torch.eye(3), torch.zeros(3), f, f, w / 2, h / 2, w, h, near=near,
+        opacities=opacities,
+    )  # fmt: skip
+    leaves = (proj.means2d, proj.transform, proj.normal, opacities, colors)
+
+    def camera(**kw):
+        return Camera(
+            torch.eye(3, **kw), torch.zeros(3, **kw), f, f, w / 2, h / 2, w, h
+        )
+
+    want = [t.double().requires_grad_() for t in leaves]
+    ref = rasterize_gaussians_2dgs_ref(
+        want[0], proj.depths.double(), *want[1:], proj.valid, w, h, near=near
+    )
+    _normal_consistency_torch(
+        ref["normal"], ref["depth"], 1 - ref["final_T"], camera(dtype=torch.float64)
+    ).backward()
+
+    got = [t.to("mps").requires_grad_() for t in leaves]
+    _, depth, normal, _, final_T = rasterize_gaussians_2dgs(
+        got[0], got[1].reshape(n, 9), *got[2:], proj.depths.to("mps"),
+        proj.rects.to("mps"), proj.valid.to("mps"), w, h, near=near,
+    )  # fmt: skip
+    normal_consistency_loss(normal, depth, 1 - final_T, camera(device="mps")).backward()
+
+    for name, a, b in zip(("means2d", "transform", "normal", "opacities"), got, want):
+        assert (a.grad.cpu() - b.grad).norm() <= 1e-3 * b.grad.norm(), name

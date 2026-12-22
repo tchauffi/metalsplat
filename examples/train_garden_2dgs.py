@@ -2,8 +2,7 @@
 data/garden, using the 2D Gaussian Splatting paper's (Huang et al. 2024)
 own hyperparameters: per-group learning rates (feature/opacity/scaling/
 rotation held constant, only position decayed), lambda_dssim=0.2,
-lambda_normal (active after iteration 7000; 0.01 here rather
-than the paper's 0.05 -- see the constant), lambda_dist=100 (active
+lambda_normal=0.05 (active after iteration 7000), lambda_dist=100 (active
 after iteration 3000; the paper's own weight for unbounded scenes, which
 garden is -- 1000 for bounded ones -- rather than the reference repo's
 shipped 0.0 default) and SH degree 3 grown by one band every 1000 steps --
@@ -155,35 +154,7 @@ OPACITY_LR = 0.05
 SCALING_LR = 0.005
 ROTATION_LR = 0.001
 LAMBDA_DSSIM = 0.2
-# The paper's value is 0.05. Measured deviation, for the same reason as
-# the position learning rate above: the paper's weight is calibrated
-# against its own scene normalization, and the term's *gradient* here is
-# not on the scale that weight assumes. On this scene at the 11k-gaussian
-# checkpoint, 0.05 makes the regularizer outweigh the photometric loss on
-# every geometric parameter -- gradient on means 1.6e-5 against 1.2e-5,
-# on quats 1.5e-6 against 1.0e-6, on opacity 1.5x the photometric median.
-# A term that dominates the data term steers the geometry rather than
-# regularizing it, and the surfaces visibly break up shortly after
-# LAMBDA_NORMAL_START_ITER.
-#
-# Measured over matched 3000-step runs (term on at 1500, both of this
-# file's opacity-schedule fixes in place), against a no-regularizer
-# control at 22.8% folded / 24.49 dB:
-#
-#   0.05  8.6% folded, 23.21 dB -- best surface coherence, but the normal
-#         map keeps a needle structure and scale-ratio p99 rises to 16.4
-#         against the control's 11.5
-#   0.01 18.0% folded, 25.93 dB -- smooth normal map, scale ratio p99
-#         11.4 (i.e. no needles), and the best PSNR of any arm including
-#         the control
-#
-# Ramping 0.05 in over 500 steps instead of switching it on was also
-# measured (9.2% folded, 23.38 dB): indistinguishable from the step
-# change, so the breakup is the term's sustained strength, not a shock at
-# switch-on. Raise this back toward 0.05 if surface quality for meshing
-# matters more than the render, and watch the normal map rather than PSNR
-# when you do.
-LAMBDA_NORMAL = 0.01
+LAMBDA_NORMAL = 0.05  # the paper's value
 LAMBDA_NORMAL_START_ITER = 7000  # paper: `lambda_normal if iteration > 7000 else 0`
 # The reference repo ships 0.0; the paper uses 100 (unbounded, which garden
 # is) / 1000 (bounded). Those values transfer directly now that the

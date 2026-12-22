@@ -33,8 +33,9 @@ class FusedNormalConsistency(torch.autograd.Function):
         # On device: reading the upstream gradient back would stall the CPU.
         scale = (grad_out.reshape(1) / ((h - 2) * (w - 2))).float().contiguous()
         d_normal, d_depth = torch.empty_like(normal), torch.empty_like(depth)
+        d_alpha = torch.empty_like(depth)
         load_kernel("normal_consistency").normal_consistency_backward(
-            *ctx.saved_tensors, ctx.intrinsics, w, h, scale, d_normal, d_depth,
+            *ctx.saved_tensors, ctx.intrinsics, w, h, scale, d_normal, d_depth, d_alpha,
             threads=(w, h),
         )  # fmt: skip
-        return d_normal, d_depth, None, None, None, None, None, None
+        return d_normal, d_depth, d_alpha, None, None, None, None, None

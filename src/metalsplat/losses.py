@@ -252,11 +252,14 @@ def normal_consistency_loss(
     toward mutual consistency, not just the rendered normal toward a fixed
     target. Its alpha *scale* is detached, also matching.
 
-    Note `alpha` itself carries no gradient here: it comes from
-    `render_2dgs`'s `final_T`, which this codebase's rasterizer treats as a
-    forward-only structural output. The official rasterizer does
-    differentiate its alpha channel, so the depth-normalization path
-    differs from it by that (conservative) omission.
+    `alpha` does carry gradient through the depth's division, as in the
+    official implementation: pass `1 - final_T` without detaching it.
+    Dropping it is not a small approximation. The gradient of
+    `rendered_depth` alone reads "move this surface back" as "make these
+    splats more opaque", at the scale of the depth itself. On a trained
+    lego model that made this loss's gradient 16-50x too large and
+    unrelated in direction to the right one, and training collapsed from
+    29.9 to 17.5 dB within 500 steps of switching it on.
 
     Only defined on interior pixels (finite differences need both
     neighbours), so this compares `rendered_normal[1:-1, 1:-1]` against
@@ -271,7 +274,6 @@ def normal_consistency_loss(
         and rendered_depth.dtype == rendered_normal.dtype == alpha.dtype
         and rendered_depth.dtype == torch.float32
         and min(rendered_depth.shape) >= 3
-        and not alpha.requires_grad
     ):
         from metalsplat.ops.normal_consistency import FusedNormalConsistency
 
@@ -348,6 +350,5 @@ def _normal_consistency_torch(
     # where that belongs, and it costs nothing per pixel.
     dot = (pseudo_normal * normal_cam).sum(-1)
     # `alpha` matches the rendered normal's own alpha weighting; detached,
-    # as upstream. It is already gradient-free here (final_T is forward-only)
-    # but the detach keeps that intent explicit.
+    # as upstream -- only the depth's division differentiates it.
     return (1.0 - alpha[1:-1, 1:-1].detach() * dot).mean()

@@ -45,7 +45,7 @@ DEVICE = "mps"
 NEAR = 0.2  # render_2dgs's default
 # train_garden_2dgs.py's rates and weights; the means rate is mid-schedule.
 LR_SCALES, LR_QUATS, LR_SH, LR_OPACITY = 0.005, 0.001, 0.0025, 0.05
-LAMBDA_NORMAL, LAMBDA_DIST = 0.01, 100.0
+LAMBDA_NORMAL, LAMBDA_DIST = 0.05, 100.0
 
 
 def leaves(*tensors):
@@ -91,7 +91,9 @@ def staged_step(state, cam, target, bg, timer, counters):
         ),
     )  # fmt: skip
     image, depth, normal_map, distortion, final_T = maps
-    l_image, l_depth, l_normal, l_dist = leaves(image, depth, normal_map, distortion)
+    l_image, l_depth, l_normal, l_dist, l_final_T = leaves(
+        image, depth, normal_map, distortion, final_T
+    )
     photo = timer(
         "fwd loss (L1 + SSIM)", lambda: gaussian_splatting_loss(l_image, target)
     )
@@ -99,22 +101,23 @@ def staged_step(state, cam, target, bg, timer, counters):
         "fwd regularizers",
         lambda: (
             LAMBDA_NORMAL
-            * normal_consistency_loss(l_normal, l_depth, 1.0 - final_T, cam)
+            * normal_consistency_loss(l_normal, l_depth, 1.0 - l_final_T, cam)
             + LAMBDA_DIST * distortion_loss(l_dist)
         ),
     )
 
     # Backward, stage by stage.
     (g_image,) = timer("bwd loss (L1 + SSIM)", lambda: grad(photo, [l_image]))
-    g_depth, g_normal, g_dist = timer(
-        "bwd regularizers", lambda: grad(regular, [l_depth, l_normal, l_dist])
+    g_depth, g_normal, g_dist, g_final_T = timer(
+        "bwd regularizers",
+        lambda: grad(regular, [l_depth, l_normal, l_dist, l_final_T]),
     )
     g_m2d, g_tr, g_n, g_op, g_col, g_z = timer(
         "bwd rasterize",
         lambda: grad(
-            [image, depth, normal_map, distortion],
+            [image, depth, normal_map, distortion, final_T],
             inputs,
-            [g_image, g_depth, g_normal, g_dist],
+            [g_image, g_depth, g_normal, g_dist, g_final_T],
         ),
     )
     g_sh, g_means_sh = timer(

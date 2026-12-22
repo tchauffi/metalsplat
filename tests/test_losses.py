@@ -387,13 +387,13 @@ def test_fused_normal_consistency_matches_torch():
             R_wc=camera.R_wc.to(device, dtype),
             t_wc=camera.t_wc.to(device, dtype),
         )
-        n, d = (x.to(device, dtype).requires_grad_() for x in (normal, depth))
-        loss = loss_fn(n, d, alpha.to(device, dtype), cam)
+        n, d, a = (x.to(device, dtype).requires_grad_() for x in (normal, depth, alpha))
+        loss = loss_fn(n, d, a, cam)
         (3.0 * loss).backward()
-        return [x.detach().cpu().double() for x in (loss, n.grad, d.grad)]
+        return [x.detach().cpu().double() for x in (loss, n.grad, d.grad, a.grad)]
 
     want = run(_normal_consistency_torch, "cpu", torch.float64)
     got = run(normal_consistency_loss, "mps", torch.float32)
-    for name, a, b in zip(("loss", "d_normal", "d_depth"), got, want):
+    for name, a, b in zip(("loss", "d_normal", "d_depth", "d_alpha"), got, want):
         assert torch.isfinite(a).all(), name
         assert (a - b).norm() <= 1e-4 * b.norm(), name
