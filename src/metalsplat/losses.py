@@ -252,16 +252,46 @@ def normal_consistency_loss(
     toward mutual consistency, not just the rendered normal toward a fixed
     target. Its alpha *scale* is detached, also matching.
 
-    Note `alpha` itself carries no gradient here: it comes from
-    `render_2dgs`'s `final_T`, which this codebase's rasterizer treats as a
-    forward-only structural output. The official rasterizer does
-    differentiate its alpha channel, so the depth-normalization path
-    differs from it by that (conservative) omission.
+    `alpha` does carry gradient through the depth's division, as in the
+    official implementation: pass `1 - final_T` without detaching it.
+    Dropping it is not a small approximation. The gradient of
+    `rendered_depth` alone reads "move this surface back" as "make these
+    splats more opaque", at the scale of the depth itself. On a trained
+    lego model that made this loss's gradient 16-50x too large and
+    unrelated in direction to the right one, and training collapsed from
+    29.9 to 17.5 dB within 500 steps of switching it on.
 
     Only defined on interior pixels (finite differences need both
     neighbours), so this compares `rendered_normal[1:-1, 1:-1]` against
     the pseudo-normal.
+
+    On MPS this is one fused Metal kernel each way
+    (metalsplat.ops.normal_consistency), with the same value and gradients
+    as `_normal_consistency_torch`, which it falls back to elsewhere.
     """
+    if (
+        rendered_depth.device.type == "mps"
+        and rendered_depth.dtype == rendered_normal.dtype == alpha.dtype
+        and rendered_depth.dtype == torch.float32
+        and min(rendered_depth.shape) >= 3
+    ):
+        from metalsplat.ops.normal_consistency import FusedNormalConsistency
+
+        return FusedNormalConsistency.apply(
+            rendered_normal, rendered_depth, alpha, camera.R_wc,
+            camera.fx, camera.fy, camera.cx, camera.cy,
+        )  # fmt: skip
+    return _normal_consistency_torch(rendered_normal, rendered_depth, alpha, camera)
+
+
+def _normal_consistency_torch(
+    rendered_normal: torch.Tensor,  # (H, W, 3), world-space, from render_2dgs
+    rendered_depth: torch.Tensor,  # (H, W), camera-space z, from render_2dgs
+    alpha: torch.Tensor,  # (H, W) accumulated opacity, i.e. 1 - render_2dgs's final_T
+    camera: Camera,
+) -> torch.Tensor:
+    """The plain-PyTorch normal-consistency loss: reference for the fused
+    kernel, and the fallback wherever it does not apply."""
     h, w = rendered_depth.shape
     # Expected depth. The `where` is not just cosmetic: a plain
     # `rendered_depth / alpha.clamp_min(eps)` would send gradients through
@@ -320,6 +350,5 @@ def normal_consistency_loss(
     # where that belongs, and it costs nothing per pixel.
     dot = (pseudo_normal * normal_cam).sum(-1)
     # `alpha` matches the rendered normal's own alpha weighting; detached,
-    # as upstream. It is already gradient-free here (final_T is forward-only)
-    # but the detach keeps that intent explicit.
+    # as upstream -- only the depth's division differentiates it.
     return (1.0 - alpha[1:-1, 1:-1].detach() * dot).mean()

@@ -11,6 +11,8 @@
 #include <metal_atomic>
 using namespace metal;
 
+#include "tile_block.metal"
+
 // Far plane used only to normalize depth for the distortion regularizer.
 // Matches diff-surfel-rasterization's `__device__ const float far_n = 100.0`;
 // see rasterize_2dgs_ref's module docstring for why the distortion term is
@@ -94,6 +96,53 @@ inline float ray_splat_alpha(
     return alpha;
 }
 
+// Sub-tile culling (see rasterize.metal): false only if the splat's alpha is
+// below 1/255 everywhere in the pixel rectangle [lo, hi].
+//
+// With t = 2 ln(255 opacity), alpha reaches 1/255 iff rho <= t, where rho is
+// the smaller of rho_screen and rho_uv. The first is a disk around the
+// projected centre. For the second, the cross product ray_splat_alpha solves
+// with is linear in the pixel: relative to the centre,
+//   cr(d) = c0 + d.x cx + d.y cy,  (u, v) = cr.xy / cr.z,
+// so rho_uv <= t iff q(d) = |cr.xy|^2 - t cr.z^2 <= 0. That region contains
+// the centre (u = v = 0) and is connected, so if it reaches a rectangle that
+// does not hold the centre it crosses one of the four edges, on each of which
+// q is a quadratic in one variable.
+inline float conic_q(float3 cr, float t) {
+    float a = dot(cr.xy, cr.xy), b = t * cr.z * cr.z;
+    return a - b - 1e-5 * (a + b);  // less a margin for the cancellation
+}
+
+// Whether q <= 0 anywhere on cr = p + s d, s in [lo, hi].
+inline bool edge_reached(float3 p, float3 d, float lo, float hi, float t) {
+    float a = dot(d.xy, d.xy) - t * d.z * d.z;
+    float b = dot(p.xy, d.xy) - t * p.z * d.z;
+    float s = a > 0.0 ? clamp(-b / a, lo, hi) : lo;
+    return !(min(min(conic_q(p + lo * d, t), conic_q(p + hi * d, t)),
+                 conic_q(p + s * d, t)) > 0.0);
+}
+
+inline bool splat_reaches_block(float3 row0, float3 row1, float3 row2, float2 mean2d,
+                                float opacity, float filter_size, float2 lo, float2 hi)
+{
+    // Padded by the rounding of the per-pixel solve, in pixels.
+    float pad = 0.02 + 2e-6 * (fabs(mean2d.x) + fabs(mean2d.y));
+    float2 l = lo - mean2d - pad, h = hi - mean2d + pad;
+    if (all(l <= 0.0) && all(h >= 0.0)) return true;
+    float t = 2.0 * log(255.0 * opacity);
+    t += 0.005 * fabs(t) + 1e-3;
+    if (t <= 0.0) return false;
+    float2 nearest = clamp(float2(0.0), l, h);
+    if (dot(nearest, nearest) <= t * filter_size * filter_size) return true;
+
+    float3 r0 = row0 - mean2d.x * row2, r1 = row1 - mean2d.y * row2;
+    float3 c0 = cross(r0, r1), cx = cross(r1, row2), cy = cross(row2, r0);
+    return edge_reached(c0 + l.x * cx, cy, l.y, h.y, t)
+        || edge_reached(c0 + h.x * cx, cy, l.y, h.y, t)
+        || edge_reached(c0 + l.y * cy, cx, l.x, h.x, t)
+        || edge_reached(c0 + h.y * cy, cx, l.x, h.x, t);
+}
+
 #define FORWARD_BATCH 256
 
 kernel void rasterize_2dgs_forward(
@@ -122,7 +171,9 @@ kernel void rasterize_2dgs_forward(
     device int* out_last_contributor,                        // (H,W)
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint2 local_pos [[thread_position_in_threadgroup]],
-    uint local_idx [[thread_index_in_threadgroup]])
+    uint local_idx [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_width [[threads_per_simdgroup]])
 {
     // Batched through threadgroup memory, with the walk stopping once every
     // pixel of the tile has saturated: see rasterize.metal's forward.
@@ -136,8 +187,13 @@ kernel void rasterize_2dgs_forward(
     threadgroup float sh_depth_fallback[FORWARD_BATCH];
     threadgroup atomic_uint n_done;
 
-    uint px = tg_pos.x * uint(tile_size) + local_pos.x;
-    uint py = tg_pos.y * uint(tile_size) + local_pos.y;
+    uint2 lp = tile_pixel(local_idx, local_pos, tile_size);
+    uint px = tg_pos.x * uint(tile_size) + lp.x;
+    uint py = tg_pos.y * uint(tile_size) + lp.y;
+    // Lanes present: a tile under 32 pixels fills only part of a SIMD group.
+    uint width = min(simd_width, simd_max(lane) + 1);
+    float2 block_lo = float2(simd_min(px), simd_min(py)) + 0.5;
+    float2 block_hi = float2(simd_max(px), simd_max(py)) + 0.5;
     // No early return: every thread must reach the barriers.
     bool inside = (px < uint(img_width)) && (py < uint(img_height));
     uint n_threads = uint(tile_size * tile_size);
@@ -179,7 +235,17 @@ kernel void rasterize_2dgs_forward(
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (atomic_load_explicit(&n_done, memory_order_relaxed) == n_threads) break;
 
-      for (int j = 0; j < count && !done; j++) {
+      // Bit s: gaussian s of the batch can reach this SIMD group's block.
+      uint masks[FORWARD_BATCH / 32] = {0};
+      for (int s = int(lane); s < count; s += int(width))
+          if (splat_reaches_block(sh_row0[s], sh_row1[s], sh_row2[s], sh_mean2d[s],
+                                  sh_opacity[s], filter_size, block_lo, block_hi))
+              masks[s / 32] |= 1u << (s % 32);
+      for (int w = 0; w < FORWARD_BATCH / 32; w++) masks[w] = simd_or(masks[w]);
+
+      for (int w = 0; w < FORWARD_BATCH / 32 && !done; w++)
+      for (uint bits = masks[w]; bits != 0; bits &= bits - 1) {
+        int j = w * 32 + int(ctz(bits));
         int idx = batch_start + j;
         float3 hu, hv; float wloc, u, v, z_hit, raw, rho; bool degenerate, uv_active;
         float alpha = ray_splat_alpha(
@@ -310,6 +376,7 @@ kernel void rasterize_2dgs_forward(
 // is -lambda . dF/dparam (dF1/d(row0) = dF2/d(row1) = (u,v,1),
 // dF1/d(row2) = -px*(u,v,1), dF2/d(row2) = -py*(u,v,1)).
 #define BACKWARD_BATCH 256
+#define BWORDS ((BACKWARD_BATCH + 31) / 32)  // mask words per batch
 
 kernel void rasterize_2dgs_backward(
     device const float* means2d,             // (N,2)
@@ -332,7 +399,7 @@ kernel void rasterize_2dgs_backward(
     device const float* dist_m2,                          // (H,W), from forward, sum of weight*m*m
     device const int* last_contributor,                    // (H,W), from forward
     device const float* d_out_image,                       // (H,W,3)
-    device const float* d_out_depth,                         // (H,W)
+    device const float* d_out_depth_alpha,                    // (H,W,2) gradients of depth and of 1 - final_T
     device const float* d_out_normal,                         // (H,W,3)
     device const float* d_out_distortion,                      // (H,W)
     device atomic_float* d_means2d,                              // (N,2)
@@ -346,7 +413,8 @@ kernel void rasterize_2dgs_backward(
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint2 local_pos [[thread_position_in_threadgroup]],
     uint local_idx [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_width [[threads_per_simdgroup]])
 {
     threadgroup atomic_int tile_last;
     threadgroup float3 sh_row0[BACKWARD_BATCH];
@@ -359,8 +427,13 @@ kernel void rasterize_2dgs_backward(
     threadgroup float sh_depth_fallback[BACKWARD_BATCH];
     threadgroup int sh_gid[BACKWARD_BATCH];
 
-    uint px = tg_pos.x * uint(tile_size) + local_pos.x;
-    uint py = tg_pos.y * uint(tile_size) + local_pos.y;
+    uint2 lp = tile_pixel(local_idx, local_pos, tile_size);
+    uint px = tg_pos.x * uint(tile_size) + lp.x;
+    uint py = tg_pos.y * uint(tile_size) + lp.y;
+    // Lanes present: a tile under 32 pixels fills only part of a SIMD group.
+    uint width = min(simd_width, simd_max(lane) + 1);
+    float2 block_lo = float2(simd_min(px), simd_min(py)) + 0.5;
+    float2 block_hi = float2(simd_max(px), simd_max(py)) + 0.5;
     bool inside = (px < uint(img_width)) && (py < uint(img_height));
 
     uint tile_id = tg_pos.y * uint(tiles_x) + tg_pos.x;
@@ -374,13 +447,15 @@ kernel void rasterize_2dgs_backward(
     float pcx = float(px) + 0.5, pcy = float(py) + 0.5;
 
     float3 d_C = active ? float3(d_out_image[pixel_idx*3+0], d_out_image[pixel_idx*3+1], d_out_image[pixel_idx*3+2]) : float3(0.0);
-    float d_Depth = active ? d_out_depth[pixel_idx] : 0.0;
+    float d_Depth = active ? d_out_depth_alpha[pixel_idx * 2 + 0] : 0.0;
+    float d_Alpha = active ? d_out_depth_alpha[pixel_idx * 2 + 1] : 0.0;
     float3 d_Normal = active ? float3(d_out_normal[pixel_idx*3+0], d_out_normal[pixel_idx*3+1], d_out_normal[pixel_idx*3+2]) : float3(0.0);
     float d_Dist = active ? d_out_distortion[pixel_idx] : 0.0;
 
     float T = active ? final_T[pixel_idx] : 0.0;
     float3 A_color = float3(background[0], background[1], background[2]);
     float A_depth = 0.0;
+    float A_alpha = 0.0;  // 1 - final_T is the same kind of sum, with q_k = 1
     float3 A_normal = float3(0.0);
 
     // Distortion running state: A_run/M1_run/M2_run = prefix moments
@@ -421,7 +496,19 @@ kernel void rasterize_2dgs_backward(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int j = count - 1; j >= 0; j--) {
+        uint masks[BWORDS] = {0};  // gaussians that can reach this group's block
+        for (int s = int(lane); s < count; s += int(width))
+            if (batch_start + s <= simd_last &&
+                splat_reaches_block(sh_row0[s], sh_row1[s], sh_row2[s], sh_mean2d[s],
+                                    sh_opacity[s], filter_size, block_lo, block_hi))
+                masks[s / 32] |= 1u << (s % 32);
+        for (int w = 0; w < BWORDS; w++) masks[w] = simd_or(masks[w]);
+
+        for (int w = BWORDS - 1; w >= 0; w--)
+        for (uint bits = masks[w]; bits != 0;) {
+            int bit = 31 - int(clz(bits));
+            bits &= ~(1u << bit);
+            int j = w * 32 + bit;
             float3 g_row0 = float3(0.0), g_row1 = float3(0.0), g_row2 = float3(0.0);
             float3 g_normal = float3(0.0), g_color = float3(0.0);
             float2 g_mean2d = float2(0.0);
@@ -457,7 +544,7 @@ kernel void rasterize_2dgs_backward(
                     float3 normal_g = sh_normal[j];
 
                     float d_alpha_c = dot(T * (color - A_color), d_C);
-                    float d_alpha_z = T * (z_hit - A_depth) * d_Depth;
+                    float d_alpha_z = T * ((z_hit - A_depth) * d_Depth + (1.0 - A_alpha) * d_Alpha);
                     float d_alpha_n = dot(T * (normal_g - A_normal), d_Normal);
 
                     // Distortion runs on normalized depth `m`, so every
@@ -562,6 +649,7 @@ kernel void rasterize_2dgs_backward(
 
                     A_color = alpha * color + (1.0 - alpha) * A_color;
                     A_depth = alpha * z_hit + (1.0 - alpha) * A_depth;
+                    A_alpha = alpha + (1.0 - alpha) * A_alpha;
                     A_normal = alpha * normal_g + (1.0 - alpha) * A_normal;
                     Lsuf = Lsuf + weight * Gsuf;
                     Asuf = Asuf + weight;

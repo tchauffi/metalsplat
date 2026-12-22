@@ -231,7 +231,7 @@ class Render2DGSAux(NamedTuple):
     image: torch.Tensor  # (H, W, 3)
     means2d: torch.Tensor  # (N, 2), with retain_grad() called
     valid: torch.Tensor  # (N,)
-    final_T: torch.Tensor  # (H, W) per-pixel transmittance, requires_grad=False
+    final_T: torch.Tensor  # (H, W) per-pixel transmittance, differentiable
     depth: (
         torch.Tensor
     )  # (H, W) alpha-weighted ray-splat-intersection depth, differentiable

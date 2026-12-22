@@ -348,20 +348,17 @@ post-process, and not available at all from the 3DGS pipeline.
 The normal pane is the one worth reading closely, because it is the whole
 argument for 2DGS. Colour encodes *world-space* orientation, so a correctly
 reconstructed surface holds one steady colour as the camera moves: the
-table top stays flat magenta through the entire revolution, the paving
-holds its own tone, and the vase shows a smooth gradient around its curve.
-Where the colour boils instead -- grass, background foliage -- the geometry
-genuinely isn't planar, and a flat disk is the wrong primitive for it.
-That is the trade-off visible in a single frame.
+table top, the paving and the lawn stay the same flat magenta through the
+entire revolution, and the vase shows a smooth gradient around its curve.
+The foliage behind is many-coloured because leaves do face every way.
 
 Trained by `examples/train_garden_2dgs.py` and rendered by
 `examples/render_video_2dgs.py`: 15000 iterations at half resolution
-(`RESOLUTION_DOWNSCALE = 2.0`, the script's current default), reaching
-**24.8 dB PSNR / 0.719 SSIM** on the 24 held-out views
-with 812k surfels. That figure is *not* comparable to the 3DGS one at the top of this
-README -- that run is at full resolution with 330k gaussians, and PSNR
-rises as resolution falls, so the two differ by more than the method. No
-like-for-like comparison has been run.
+(`RESOLUTION_DOWNSCALE = 2.0`, the script's current default) in 3.3 minutes
+on an M3 Pro, reaching **26.53 dB PSNR / 0.838 SSIM** on the 24 held-out
+views with 235k surfels. At the same resolution, views and step count, the
+3DGS pipeline (`examples/train_garden.py`) reaches 27.19 dB with 319k
+gaussians: 2DGS trades some image quality for a surface.
 
 ### Why a second pipeline
 
@@ -464,7 +461,14 @@ reduction.
 uv run python examples/train_garden_2dgs.py
 ```
 
-Same COLMAP scene and loader as the 3DGS script, starting from the 2DGS
+For a NeRF-Synthetic scene, on random background colours so that no splats
+pose as the background (lego: 33.57 dB with 84k surfels in 7 minutes):
+
+```bash
+uv run python examples/train_blender_2dgs.py --data path/to/nerf_synthetic/lego
+```
+
+The garden script uses the same COLMAP scene and loader as the 3DGS one, starting from the 2DGS
 paper's own hyperparameters (read off the reference implementation's
 `OptimizationParams` and `train.py`): `lambda_dssim=0.2`,
 `lambda_normal=0.05`, SH degree 3 grown one band at a time, adaptive
