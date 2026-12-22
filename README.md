@@ -8,7 +8,7 @@ Splatting** (best novel-view quality) and **[2D Gaussian
 Splatting](#2d-gaussian-splatting)** (flat oriented surfels with exact,
 differentiable depth and normals, for when the geometry itself matters).
 
-![RGB and depth renders of the garden scene, over a full orbit](docs/garden_orbit.webp)
+![RGB and depth renders of the garden scene, over a full orbit](https://raw.githubusercontent.com/tchauffi/metalsplat/main/docs/garden_orbit.webp)
 
 *Full-quality h264 version: [`docs/garden_orbit.mp4`](https://github.com/tchauffi/metalsplat/raw/main/docs/garden_orbit.mp4)*
 
@@ -26,9 +26,28 @@ GPU, reaching **23.5 dB PSNR / 0.741 SSIM** on the 24 held-out views with
 (`NUM_ITERS = 30_000`, `RESOLUTION_DOWNSCALE = 2.0`) -- its constants
 block is the source of truth for what a run uses.
 
+## Installation
+
+```bash
+uv add metalsplat          # in a uv project
+uv pip install metalsplat  # in any virtual environment
+pip install metalsplat     # without uv
+```
+
+The examples and tests are in the repository, not in the package. To run
+them, clone it and use [uv](https://docs.astral.sh/uv/):
+
+```bash
+git clone https://github.com/tchauffi/metalsplat
+cd metalsplat
+uv sync
+uv run pytest
+uv run python examples/fit_image.py
+```
+
 ## Requirements
 
-- macOS on Apple Silicon (uses the `mps` PyTorch backend).
+- macOS on Apple Silicon (uses the `mps` PyTorch backend), Python 3.12+.
 - `torch.mps.compile_shader` (present in this project's pinned torch
   version). Kernels are Metal Shading Language source compiled at *runtime*
   via PyTorch's built-in Metal compiler -- no Xcode command-line tools or
@@ -40,12 +59,6 @@ block is the source of truth for what a run uses.
   that choice -- and set it before your own `import pycolmap` if you
   import pycolmap directly alongside torch, since the loader only sets it
   when it runs.
-
-```bash
-uv sync
-uv run pytest
-uv run python examples/fit_image.py
-```
 
 ## Usage
 
@@ -323,7 +336,7 @@ Fields"). It shares this repo's tiling stage and SH color path with the
 3DGS pipeline but has its own model, kernels, render entry point, losses
 and densification.
 
-![RGB and surface-normal renders of the garden scene, over a full orbit](docs/garden_2dgs_orbit.webp)
+![RGB and surface-normal renders of the garden scene, over a full orbit](https://raw.githubusercontent.com/tchauffi/metalsplat/main/docs/garden_2dgs_orbit.webp)
 
 *Full-quality h264 version: [`docs/garden_2dgs_orbit.mp4`](https://github.com/tchauffi/metalsplat/raw/main/docs/garden_2dgs_orbit.mp4)*
 

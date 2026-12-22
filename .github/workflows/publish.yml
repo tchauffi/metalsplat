@@ -1,0 +1,89 @@
+name: publish
+
+# Publishing a GitHub release builds the package, tests the wheel against the
+# newest versions of its dependencies, and uploads it to PyPI. Pull requests
+# that touch the packaging run everything except the upload.
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/publish.yml
+      - pyproject.toml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Check that the tag matches the version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: test "$TAG" = "v$(uv version --short)"
+
+      - name: Build
+        run: uv build
+
+      - name: Check the PyPI page
+        run: uvx twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      # Not the lock file: what `pip install metalsplat` gives today.
+      - name: Install the wheel
+        run: |
+          rm -rf src
+          uv venv --python 3.13
+          uv pip install dist/*.whl pytest
+          uv pip list
+
+      - name: Check the GPU
+        run: .venv/bin/python .github/check_gpu.py
+
+      - name: Run tests
+        run: .venv/bin/python -m pytest -rs
+
+  publish:
+    needs: [build, test]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # lets PyPI verify this workflow, instead of a token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
+The first version on PyPI: `uv add metalsplat` or `pip install metalsplat`.
+The code is the same as in 0.4.0.
+
+### Added
+
+- GitHub releases are published to PyPI, after testing the wheel against the
+  newest versions of its dependencies.
+- README: installation instructions, and acknowledgements of the research
+  this package builds on.
+
 ## [0.4.0] - 2026-12-22
 
 Training steps are 3.5-4.6x faster than in 0.3.0 and renders 1.5x faster.
@@ -248,7 +260,8 @@ Initial release.
 - Ruff-based linting/formatting with pre-commit hooks.
 - MIT license, PyPI classifiers, keywords, and project URLs.
 
-[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/tchauffi/metalsplat/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tchauffi/metalsplat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tchauffi/metalsplat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/tchauffi/metalsplat/compare/v0.1.0...v0.2.0
