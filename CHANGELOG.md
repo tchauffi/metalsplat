@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The 3DGS rasterizer skips, for each 8x4 pixel block of a tile, the
+  gaussians that cannot reach that block, forward and backward, with
+  bit-identical images. Lego (245k gaussians, 800x800): a training step
+  17.5 -> 15.6 ms, a render 5.8 -> 5.2 ms.
+
 ### Fixed
 
+- `examples/profile_step.py` times the fused SH colour and activation
+  kernels that `render()` uses, not the PyTorch ops they replaced.
 - The source distribution is a pax tar archive, the format PyPI will
   require; 0.4.1's used GNU headers. Building from source now needs
   `uv_build` 0.13 or newer.
