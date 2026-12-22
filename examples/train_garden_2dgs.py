@@ -133,6 +133,7 @@ from metalsplat.training import (
     calibrate_initial_scale,
     estimate_scene_scale,
     save_image,
+    surface_aligned_quats,
 )
 
 DEVICE = "mps"
@@ -331,6 +332,7 @@ def main() -> None:
     model = Gaussian2DModel(
         scene.points,
         scales=scales,
+        quats=surface_aligned_quats(scene.points),
         colors=scene.colors,
         opacities=opacities,
         sh_degree=SH_DEGREE,

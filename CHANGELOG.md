@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `metalsplat.training.surface_aligned_quats`: initial 2DGS orientations
+  that lay each disk flat on the point cloud around it, used by
+  `train_garden_2dgs.py`. Garden: 301k -> 238k gaussians at the same quality
+  (26.52 -> 26.67 dB), ground disks 15 -> 9 degrees from flat.
 - `examples/profile_step_2dgs.py`: times every stage of a 2DGS training
   step, as `profile_step.py` does for 3DGS.
 
