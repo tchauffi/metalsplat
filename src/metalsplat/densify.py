@@ -104,8 +104,13 @@ def densify_and_prune(
     max_radii2d: torch.Tensor | None = None,
     max_screen_size: float | None = None,
     max_world_size: float | None = None,
+    candidate_mask: torch.Tensor | None = None,
 ) -> tuple[GaussianModel, DensifyStats]:
     """Splits, clones and prunes, returning the new model and stats.
+
+    `candidate_mask`, if given, is an (N,) bool a gaussian must also pass to
+    be split or cloned, on top of the gradient bar (FastGS's multi-view
+    score, see metalsplat.strategy.FastGSStrategy).
 
     A candidate whose largest scale exceeds `scene_scale` is split into two
     smaller children; any other candidate is cloned. The reference sets this
@@ -155,6 +160,8 @@ def densify_and_prune(
     candidates, threshold = select_candidates(
         avg_grad, visible, grad_percentile, grad_threshold, max_points
     )
+    if candidate_mask is not None:
+        candidates = candidates & candidate_mask
 
     scales = model.scales.detach()
     is_large = candidates & (scales.max(dim=-1).values > scene_scale)

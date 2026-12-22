@@ -279,3 +279,52 @@ def rasterize_gaussians(
     if return_aux:
         return image, depth, final_T
     return image
+
+
+@torch.no_grad()
+def count_contributions(
+    means2d: torch.Tensor,
+    depths: torch.Tensor,
+    conics: torch.Tensor,
+    opacities: torch.Tensor,
+    radii: torch.Tensor,
+    valid: torch.Tensor,
+    mask: torch.Tensor,
+    img_width: int,
+    img_height: int,
+    tile_size: int = DEFAULT_TILE_SIZE,
+) -> torch.Tensor:
+    """For each gaussian, how many pixels with `mask` set it composites into
+    -- the pixels `rasterize_gaussians` would blend it into with these same
+    inputs (alpha >= 1/255, before the pixel saturates). Returns (N,) int32.
+    `mask` is (H, W); any nonzero value counts.
+    """
+    device = means2d.device
+    n = means2d.shape[0]
+    require_mps("means2d", device)
+    check_shape("mask", mask, (img_height, img_width))
+    counts = torch.zeros(n, dtype=torch.int32, device=device)
+    if n == 0:
+        return counts
+    binning = bin_and_sort_gaussians(
+        means2d, depths, conics, radii, valid, img_width, img_height, tile_size,
+        opacities=opacities,
+    )  # fmt: skip
+    if binning.sorted_gaussian_ids.numel() == 0:
+        return counts
+    load_kernel("rasterize").rasterize_count_contributions(
+        means2d.contiguous().float(),
+        conics.contiguous().float(),
+        opacities.contiguous().float(),
+        binning.sorted_gaussian_ids.to(torch.int32).contiguous(),
+        binning.tile_bins.to(torch.int32).contiguous(),
+        mask.contiguous().float(),
+        binning.tiles_x,
+        img_width,
+        img_height,
+        tile_size,
+        counts,
+        threads=(binning.tiles_x * tile_size, binning.tiles_y * tile_size),
+        group_size=(tile_size, tile_size),
+    )
+    return counts

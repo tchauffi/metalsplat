@@ -198,6 +198,36 @@ ablations on these scenes:
 The views 3DGS does worst on in lego (`r_2`-`r_12`, ~25 dB) show a sharp
 specular highlight that degree-3 SH under an L1 loss does not fit.
 
+### Fewer gaussians: FastGS densification and pruning
+
+`--strategy fastgs` (both `train_blender.py` and `train_garden.py`) adds
+FastGS's multi-view consistent densification and pruning
+(`metalsplat.strategy.FastGSStrategy`). A few training views are rendered,
+and in each the worst pixels by L1 error are marked. A gaussian then splits
+or clones only if it is blended into enough marked pixels. After step
+15000, every 3000 steps, gaussians are pruned if they score highest on
+marked pixels weighted by each view's loss, or if their opacity is below
+0.1. The Blender script also densifies every 500 steps instead of 100, as
+FastGS's code does. The garden script keeps its own schedule.
+
+It trades some quality for a much smaller model and faster training,
+against the default strategy:
+
+| Scene | Gaussians | PSNR | LPIPS | Train |
+|---|---|---|---|---|
+| lego | 243k -> 70k | 35.52 -> 34.62 | 0.0200 -> 0.0266 | 11.1 -> 6.1 min |
+| mic | 226k -> 36k | 35.03 -> 34.56 | 0.0090 -> 0.0107 | 5.0 min |
+| ficus | 146k -> 33k | 34.70 -> 34.55 | 0.0134 -> 0.0142 | 4.5 min |
+| garden (half res.) | 328k -> 214k | 27.77 -> 27.60 | | 8.8 -> 7.6 min |
+
+Default-strategy training times on the current code were measured for lego
+and garden only. The garden script reports PSNR alone.
+
+On the Blender scenes most of the reduction comes from the 500-step densify
+interval: on lego, FastGS's error score on top of it changes the count by
+11% (90k -> 80k). On garden, where the schedule is unchanged, the score
+and pruning alone remove a third of the gaussians.
+
 ### Where a training step's time goes
 
 `examples/profile_step.py` times every stage of one training step on a

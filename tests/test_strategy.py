@@ -313,3 +313,161 @@ def test_fused_noise_follows_torch_manual_seed():
 
     assert torch.equal(run(3), run(3))
     assert not torch.equal(run(3), run(4))
+
+
+def _fastgs_scene(n=3000):
+    """A random model on MPS and two cameras looking at it from +-z."""
+    from metalsplat.camera import Camera
+
+    torch.manual_seed(0)
+    model = GaussianModel.random(n=n, bound=1.0, device="mps")
+    with torch.no_grad():
+        model.raw_scales.fill_(math.log(0.03))
+    cams = [
+        Camera.look_at(
+            torch.tensor([0.0, 0.0, z]), torch.zeros(3), torch.tensor([0.0, 1.0, 0.0]),
+            60.0, 60.0, 32.0, 32.0, 64, 64,
+        ).to("mps")
+        for z in (4.0, -4.0)
+    ]  # fmt: skip
+    return model, cams
+
+
+@mps
+def test_densify_and_prune_respects_candidate_mask():
+    from metalsplat.densify import densify_and_prune
+
+    model, _ = _fastgs_scene(n=200)
+    grad = torch.ones(200, device="mps")  # every gaussian over the bar
+    count = torch.ones(200, device="mps")
+    gate = torch.zeros(200, dtype=torch.bool, device="mps")
+    gate[:10] = True
+    _, stats = densify_and_prune(
+        model, grad, count, scene_scale=1.0, grad_threshold=0.5, candidate_mask=gate
+    )
+    assert stats.n_cloned + stats.n_split == 10
+
+
+@mps
+def test_fastgs_score_needs_error_where_the_gaussian_renders():
+    from metalsplat import render
+    from metalsplat.strategy import FastGSStrategy
+
+    model, cams = _fastgs_scene()
+    bg = torch.ones(3, device="mps")
+    with torch.no_grad():
+        fitted = [render(model, c, background=bg, antialias=False) for c in cams]
+    strategy = FastGSStrategy(
+        split_scale=0.1, cameras=cams, images=fitted, background=bg, antialias=False,
+        score_threshold=0.0,
+    )  # fmt: skip
+    state = GaussianTrainingState(model, _make_optimizer)
+    # A perfectly fitted view has no high-error pixels at all.
+    assert not strategy.densify_mask(state).any()
+
+    # Error in the top-left quarter of the first view only.
+    wrong = [fitted[0].clone(), fitted[1]]
+    wrong[0][:32, :32] = 1.0 - wrong[0][:32, :32]
+    strategy.images = wrong
+    torch.manual_seed(1)
+    mask = strategy.densify_mask(state)
+    from metalsplat.rendering import contribution_counts
+
+    in_quarter = torch.zeros(64, 64, device="mps")
+    in_quarter[:32, :32] = 1.0
+    seen = contribution_counts(model, cams[0], in_quarter, antialias=False) > 0
+    # Score = floor(count / 2) > 0, so a gaussian needs 2+ marked pixels:
+    # every flagged one renders into the quarter, and most of those do.
+    assert mask.any()
+    assert not (mask & ~seen).any()
+    assert mask.sum() > 0.5 * seen.sum()
+
+
+@mps
+def test_fastgs_score_renders_with_the_states_3d_filter():
+    """With a 3D filter on the state, the score's renders and counts use it,
+    as training's renders do: a view fitted *with* the filter marks nothing."""
+    from metalsplat import render
+    from metalsplat.strategy import FastGSStrategy
+
+    model, cams = _fastgs_scene()
+    filter_3d = torch.full((model.num_points,), 0.05, device="mps")
+    bg = torch.ones(3, device="mps")
+    with torch.no_grad():
+        fitted = [render(model, c, background=bg, filter_3d=filter_3d) for c in cams]
+        unfiltered = render(model, cams[0], background=bg)
+    assert (fitted[0] - unfiltered).abs().max() > 0.05  # the filter matters here
+    strategy = FastGSStrategy(
+        split_scale=0.1, cameras=cams, images=fitted, background=bg, score_threshold=0.0
+    )
+    state = GaussianTrainingState(model, _make_optimizer, filter_3d=filter_3d)
+    assert not strategy.densify_mask(state).any()
+
+
+@mps
+def test_fastgs_prune_by_opacity_and_multi_view_score():
+    from metalsplat import render
+    from metalsplat.rendering import contribution_counts
+    from metalsplat.strategy import FastGSStrategy
+
+    model, cams = _fastgs_scene()
+    n = model.num_points
+    with torch.no_grad():
+        model.raw_opacities[: n // 4] = -4.0  # opacity ~0.018, under 0.1
+        model.raw_opacities[n // 4 :] = 2.0  # ~0.88
+    bg = torch.ones(3, device="mps")
+    with torch.no_grad():
+        fitted = [render(model, c, background=bg, antialias=False) for c in cams]
+    strategy = FastGSStrategy(
+        split_scale=0.1, cameras=cams, images=fitted, background=bg, antialias=False
+    )
+
+    # A fitted scene marks nothing: only the faint quarter goes.
+    state = GaussianTrainingState(model, _make_optimizer)
+    assert strategy.multi_view_prune(state) == n // 4
+    assert (state.model.opacities > 0.1).all()
+
+    # Error in one region of one view: what the score prunes renders there.
+    model2, _ = _fastgs_scene()
+    with torch.no_grad():
+        model2.raw_opacities.fill_(2.0)
+        fitted2 = [render(model2, c, background=bg, antialias=False) for c in cams]
+    wrong = [fitted2[0].clone(), fitted2[1]]
+    wrong[0][:32, :32] = 1.0 - wrong[0][:32, :32]
+    quarter = torch.zeros(64, 64, device="mps")
+    quarter[:32, :32] = 1.0
+    seen = contribution_counts(model2, cams[0], quarter, antialias=False) > 0
+    strategy.images = wrong
+    state2 = GaussianTrainingState(model2, _make_optimizer)
+    before = model2.means.detach().clone()
+    n_pruned = strategy.multi_view_prune(state2)
+    assert 0 < n_pruned < seen.sum()
+    # Survivors keep their order, so the pruned ones are the rows missing.
+    kept = (before[:, None, :] == state2.model.means.detach()[None]).all(-1).any(-1)
+    assert not (~kept & ~seen).any()
+
+
+@mps
+def test_fastgs_prunes_on_the_papers_schedule():
+    from metalsplat.strategy import FastGSStrategy
+
+    calls = []
+
+    class Recording(FastGSStrategy):
+        def multi_view_prune(self, state):
+            calls.append(self._step)
+            return 0
+
+        def step(self, state, step, lr_means):
+            self._step = step
+            return super().step(state, step, lr_means)
+
+    model, cams = _fastgs_scene(n=50)
+    strategy = Recording(
+        split_scale=0.1, cameras=cams, images=[None, None], densify_stop=0,
+        reset_interval=10**9, prune_start=10**9,
+    )  # fmt: skip
+    state = GaussianTrainingState(model, _make_optimizer)
+    for step in range(15_000, 30_001, 1000):
+        strategy.step(state, step, lr_means=0.0)
+    assert calls == [18_000, 21_000, 24_000, 27_000]

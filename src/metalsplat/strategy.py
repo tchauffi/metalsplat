@@ -32,12 +32,16 @@ replaced.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 
+from metalsplat.camera import Camera
 from metalsplat.densify import densify_and_prune, prune_low_opacity, reset_opacity
+from metalsplat.losses import ssim
 from metalsplat.optim import NEW_GAUSSIAN
+from metalsplat.rendering import contribution_counts, render
 from metalsplat.sh_color import logit
 from metalsplat.splat_model import SplatModel
 from metalsplat.training import GaussianTrainingState
@@ -109,6 +113,7 @@ class DefaultStrategy(Strategy):
             and step % self.densify_interval == 0
         ):
             prune_large = step > self.reset_interval
+            candidate_mask = self.densify_mask(state)
             model, stats = densify_and_prune(
                 state.model,
                 state.grad_accum,
@@ -118,6 +123,7 @@ class DefaultStrategy(Strategy):
                 max_points=self.max_points,
                 grad_threshold=self.grad_threshold,
                 max_world_size=self.max_world_size if prune_large else None,
+                candidate_mask=candidate_mask,
             )
             if self.grad_threshold is None and stats.grad_threshold is not None:
                 self.grad_threshold = stats.grad_threshold
@@ -138,6 +144,132 @@ class DefaultStrategy(Strategy):
                 state.model, prune_opacity_thresh=self.prune_opacity
             )
             state.replace_model(model, prune_index)
+        return message
+
+    def densify_mask(self, state: GaussianTrainingState) -> torch.Tensor | None:
+        """An (N,) bool a gaussian must pass, besides the gradient bar, to be
+        split or cloned in this densify round. None: no extra condition."""
+        return None
+
+
+@dataclass
+class FastGSStrategy(DefaultStrategy):
+    """3DGS adaptive density control, densifying and pruning by where several
+    views agree the reconstruction is wrong: FastGS's multi-view consistent
+    densification and pruning (VCD and VCP; Ren et al. 2025, arXiv
+    2511.04283).
+
+    Both use a few training views sampled at random (`num_views`). In each,
+    the per-pixel L1 error (mean over channels) is min-max normalised and
+    thresholded at `error_threshold`, marking the view's worst pixels, and
+    each gaussian's count is the number of marked pixels it is blended into
+    (metalsplat.rendering.contribution_counts).
+
+    - VCD: a gaussian may split or clone only if its count, averaged over
+      the views and floored, exceeds `score_threshold`, as well as passing
+      the gradient bar.
+    - VCP: every `prune_score_interval` steps strictly between
+      `prune_score_start` and `prune_score_stop`, its counts are summed
+      over the views weighted by each view's photometric loss
+      ((1 - w) L1 + w (1 - SSIM), w = `ssim_weight`), min-max normalised
+      over the gaussians, and gaussians scoring above
+      `prune_score_threshold` -- or with opacity below
+      `prune_score_opacity` -- are removed.
+
+    Defaults are the paper's code's: 10 views, 0.1, 5, a densify round
+    every 500 steps, and pruning at 18k, 21k, 24k and 27k steps with 0.9
+    and 0.1. Its densify-time pruning, which removes only half of the
+    usual candidates, is not reproduced: pruning here keeps
+    DefaultStrategy's own schedule. Everything else is DefaultStrategy.
+
+    `cameras` and `images` are the training views; `background` and
+    `antialias` must match how training renders them (the state's
+    `filter_3d`, if any, is applied as training applies it).
+    """
+
+    cameras: Sequence[Camera] = ()
+    images: Sequence[torch.Tensor] = ()
+    background: torch.Tensor | None = None
+    antialias: bool = True
+    num_views: int = 10
+    error_threshold: float = 0.1
+    score_threshold: float = 5.0
+    densify_interval: int = 500
+    prune_score_start: int = 15_000
+    prune_score_stop: int = 30_000
+    prune_score_interval: int = 3000
+    prune_score_threshold: float = 0.9
+    prune_score_opacity: float = 0.1
+    ssim_weight: float = 0.2
+
+    @torch.no_grad()
+    def _view_scores(
+        self, state: GaussianTrainingState
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Over `num_views` sampled views: each gaussian's summed count of
+        marked pixels, the same weighted by each view's photometric loss,
+        and the number of views."""
+        if not self.cameras:
+            raise ValueError("FastGSStrategy needs the training cameras and images")
+        model = state.model
+        device = model.means.device
+        k = min(self.num_views, len(self.cameras))
+        counts = torch.zeros(model.num_points, dtype=torch.int64, device=device)
+        weighted = torch.zeros(model.num_points, device=device)
+        for i in torch.randperm(len(self.cameras))[:k].tolist():
+            cam, target = self.cameras[i], self.images[i]
+            image = render(
+                model,
+                cam,
+                background=self.background,
+                antialias=self.antialias,
+                filter_3d=state.filter_3d,
+            )
+            error = (image - target).abs().mean(dim=-1)
+            lo, hi = error.min(), error.max()
+            mask = (error - lo) / (hi - lo).clamp_min(1e-12) > self.error_threshold
+            view_counts = contribution_counts(
+                model, cam, mask, antialias=self.antialias, filter_3d=state.filter_3d
+            ).long()
+            photo = (1.0 - self.ssim_weight) * error.mean() + self.ssim_weight * (
+                1.0 - ssim(image, target)
+            )
+            counts += view_counts
+            weighted += view_counts.float() * photo
+        return counts, weighted, k
+
+    def densify_mask(self, state: GaussianTrainingState) -> torch.Tensor:
+        counts, _, k = self._view_scores(state)
+        return torch.div(counts, k, rounding_mode="floor") > self.score_threshold
+
+    @torch.no_grad()
+    def multi_view_prune(self, state: GaussianTrainingState) -> int:
+        """VCP's pruning round: removes the gaussians whose normalised
+        multi-view score exceeds `prune_score_threshold`, or whose opacity
+        is below `prune_score_opacity`. Returns how many were removed."""
+        _, weighted, _ = self._view_scores(state)
+        lo, hi = weighted.min(), weighted.max()
+        score = (weighted - lo) / (hi - lo).clamp_min(1e-12)
+        model = state.model
+        keep = (score <= self.prune_score_threshold) & (
+            model.opacities.detach() >= self.prune_score_opacity
+        )
+        n_pruned = int((~keep).sum().item())
+        if n_pruned:
+            state.replace_model(model.select(keep), keep.nonzero(as_tuple=True)[0])
+        return n_pruned
+
+    def step(
+        self, state: GaussianTrainingState, step: int, lr_means: float
+    ) -> str | None:
+        message = super().step(state, step, lr_means)
+        if (
+            self.prune_score_start < step < self.prune_score_stop
+            and step % self.prune_score_interval == 0
+        ):
+            n = self.multi_view_prune(state)
+            line = f"multi-view prune @ {step}: -{n} (n={state.model.num_points})"
+            message = f"{message}; {line}" if message else line
         return message
 
 
@@ -411,6 +543,7 @@ def mcmc_noise_lr_for(means_lr: float, scene_extent: float) -> float:
 __all__ = [
     "MCMC_MAX_COPIES",
     "DefaultStrategy",
+    "FastGSStrategy",
     "MCMCStrategy",
     "Strategy",
     "mcmc_noise_lr_for",

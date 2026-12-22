@@ -21,8 +21,9 @@ cannot be stored in a .ply, so other 3DGS viewers (Blender add-ons
 included) drew that model at 29.1 dB. A plain model looks the same in
 every viewer.
 
-Densification is `--strategy default` (3DGS adaptive density control) or
-`--strategy mcmc` (3DGS-MCMC with a fixed budget, `--cap-max`); see
+Densification is `--strategy default` (3DGS adaptive density control),
+`--strategy mcmc` (3DGS-MCMC with a fixed budget, `--cap-max`) or
+`--strategy fastgs` (FastGS's multi-view consistent densification); see
 metalsplat.strategy.
 
 Usage:
@@ -47,7 +48,12 @@ from metalsplat.camera import camera_extent
 from metalsplat.data.blender import load_blender_scene, random_init_points
 from metalsplat.losses import gaussian_splatting_loss, psnr, ssim
 from metalsplat.optim import SparseAdam, sh_lr_scale
-from metalsplat.strategy import DefaultStrategy, MCMCStrategy, mcmc_noise_lr_for
+from metalsplat.strategy import (
+    DefaultStrategy,
+    FastGSStrategy,
+    MCMCStrategy,
+    mcmc_noise_lr_for,
+)
 from metalsplat.training import (
     GaussianTrainingState,
     calibrate_initial_scale,
@@ -93,6 +99,9 @@ OPACITY_RESET_VALUE = 0.01
 PRUNE_START = 100
 PRUNE_INTERVAL = 100
 PRUNE_OPACITY_THRESH = 0.005
+# --strategy fastgs densifies every 500 steps, as FastGS's code does: its
+# score gate needs 10 extra renders per round.
+FASTGS_DENSIFY_INTERVAL = 500
 # --strategy mcmc: the reference's default budget. For a comparison with
 # the default strategy, pass that run's final gaussian count instead.
 MCMC_CAP_MAX = 1_000_000
@@ -147,10 +156,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--strategy",
-        choices=("default", "mcmc"),
+        choices=("default", "mcmc", "fastgs"),
         default="default",
-        help="densification: 3DGS adaptive density control, or 3DGS-MCMC "
-        "with a fixed budget (see metalsplat.strategy)",
+        help="densification: 3DGS adaptive density control, 3DGS-MCMC with a "
+        "fixed budget, or FastGS's multi-view consistent densification "
+        "(see metalsplat.strategy)",
     )
     parser.add_argument(
         "--cap-max",
@@ -163,7 +173,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     scene_name = args.data.expanduser().resolve().name
     out_dir = args.out or Path(__file__).parent / "blender_out" / (
-        scene_name + ("_mcmc" if args.strategy == "mcmc" else "")
+        scene_name + ("" if args.strategy == "default" else f"_{args.strategy}")
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     num_iters = args.iters
@@ -229,14 +239,29 @@ def main() -> None:
             cap_max=args.cap_max, noise_lr=mcmc_noise_lr_for(lr_means_init, extent)
         )
     else:
-        strategy = DefaultStrategy(
+        # FastGS: the default strategy, gated by a multi-view error score
+        # computed on the training views, every FASTGS_DENSIFY_INTERVAL.
+        fastgs = args.strategy == "fastgs"
+        strategy_cls = FastGSStrategy if fastgs else DefaultStrategy
+        extra = (
+            {
+                "cameras": train.cameras,
+                "images": train.images,
+                "background": background,
+                "antialias": False,  # as render() above
+            }
+            if fastgs
+            else {}
+        )
+        strategy = strategy_cls(
+            **extra,
             split_scale=split_scale,
             max_world_size=max_world_size,
             grad_threshold=DENSIFY_GRAD_THRESHOLD,
             max_points=DENSIFY_MAX_POINTS,
             densify_start=DENSIFY_START,
             densify_stop=DENSIFY_STOP,
-            densify_interval=DENSIFY_INTERVAL,
+            densify_interval=FASTGS_DENSIFY_INTERVAL if fastgs else DENSIFY_INTERVAL,
             reset_interval=OPACITY_RESET_INTERVAL,
             reset_stop=OPACITY_RESET_STOP,
             reset_value=OPACITY_RESET_VALUE,
