@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a new forward-only kernel). Against the default strategy: lego 243k ->
   70k gaussians, 35.52 -> 34.62 PSNR, 11.1 -> 6.1 min; ficus 146k -> 33k,
   -0.15 dB; garden 328k -> 214k, -0.17 dB.
+- `SparseAdam` param groups take `rest_interval`, to update the SH bands
+  above DC only every N steps at N times the learning rate (Taming 3DGS's
+  schedule), and `render(sh_rest_grad=False)` skips their gradient on the
+  other steps. `train_blender.py --sh-interval 16` uses both; the default
+  is unchanged. Lego: 9.6 -> 8.8 min, 35.50 -> 35.18 PSNR; materials:
+  7.9 -> 7.4 min, 29.99 -> 30.05 PSNR but 0.0443 -> 0.0462 LPIPS.
 - `examples/profile_step.py`: times every stage of a training step on a
   trained model (forward and backward per pipeline stage, optimizer,
   strategy), against the un-instrumented step, with tile-list counters.

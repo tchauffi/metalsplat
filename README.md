@@ -228,6 +228,21 @@ interval: on lego, FastGS's error score on top of it changes the count by
 11% (90k -> 80k). On garden, where the schedule is unchanged, the score
 and pruning alone remove a third of the gaussians.
 
+### Faster steps: updating the higher SH bands less often
+
+`train_blender.py --sh-interval 16` updates the SH bands above DC every 16
+steps instead of every step, as Taming 3DGS does, at 16 times the learning
+rate. On the other steps their gradient and Adam update are skipped. It is
+off by default because it costs quality:
+
+| Scene | PSNR | LPIPS | Train |
+|---|---|---|---|
+| lego | 35.50 -> 35.18 | 0.0200 -> 0.0221 | 9.6 -> 8.8 min |
+| materials | 29.99 -> 30.05 | 0.0443 -> 0.0462 | 7.9 -> 7.4 min |
+
+In your own loop, set `rest_interval` on the SH param group of `SparseAdam`
+and pass `sh_rest_grad=optimizer.updates_rest()` to `render`.
+
 ### Where a training step's time goes
 
 `examples/profile_step.py` times every stage of one training step on a

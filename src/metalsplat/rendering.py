@@ -42,6 +42,7 @@ def render(
     near_fade: tuple[float, float] | None = None,
     antialias: bool = True,
     filter_3d: torch.Tensor | None = None,
+    sh_rest_grad: bool = True,
 ):
     """Renders `model` from `camera`'s viewpoint. Returns an (H, W, 3) image.
 
@@ -88,6 +89,10 @@ def render(
     training camera resolved it at. Recompute it when the gaussian count
     changes, and keep it consistent between training and rendering -- a
     model trained with it expects to be rendered with it.
+
+    `sh_rest_grad=False` leaves the SH bands above DC without a gradient
+    (zero), for a step whose optimizer will not update them: pass
+    `optimizer.updates_rest()` (see SparseAdam's `rest_interval`).
     """
     opacities = model.opacities
     if filter_3d is None:
@@ -145,6 +150,7 @@ def render(
             model.means,
             camera.position.to(model.means),
             model.active_sh_degree,
+            rest_grad=sh_rest_grad,
         )
 
     result = rasterize_gaussians(
