@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gaussians that cannot reach that block, forward and backward, with
   bit-identical images. Lego (245k gaussians, 800x800): a training step
   17.5 -> 15.6 ms, a render 5.8 -> 5.2 ms.
+- A `tile_size` too large for the GPU raises an error naming the limit. M1-class
+  GPUs run 32x32 tiles without the block culling (3DGS), which they have too
+  few registers for; the default 16x16 has it everywhere.
 
 ### Fixed
 

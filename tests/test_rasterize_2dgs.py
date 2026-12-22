@@ -878,6 +878,14 @@ def test_block_culling_keeps_every_contributing_splat(tile_size):
     edge-on splats, many reaching only some of a tile's 8x4 blocks, and a few
     so close that their plane crosses the camera's. A block test that dropped
     a splat it should keep would change the maps against the brute force."""
+    from metalsplat.kernels import load_tile_kernel
+
+    try:
+        for kernel in ("rasterize_2dgs_forward", "rasterize_2dgs_backward"):
+            load_tile_kernel("rasterize_2dgs", kernel, tile_size)
+    except ValueError as error:  # M1-class GPUs never fitted 32x32 2DGS tiles
+        pytest.skip(str(error))
+
     w, h, f, near, n = 40, 27, 40.0, 0.1, 400
     g = torch.Generator().manual_seed(4)
     z = torch.rand(n, generator=g) * 3.0 + 1.0

@@ -125,6 +125,9 @@ inline bool edge_reached(float3 p, float3 d, float lo, float hi, float t) {
 inline bool splat_reaches_block(float3 row0, float3 row1, float3 row2, float2 mean2d,
                                 float opacity, float filter_size, float2 lo, float2 hi)
 {
+#if NO_CULLING
+    return true;
+#endif
     // Padded by the rounding of the per-pixel solve, in pixels.
     float pad = 0.02 + 2e-6 * (fabs(mean2d.x) + fabs(mean2d.y));
     float2 l = lo - mean2d - pad, h = hi - mean2d + pad;

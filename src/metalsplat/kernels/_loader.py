@@ -42,10 +42,31 @@ def source(filename: str, _included: set[str] | None = None) -> str:
 
 
 @functools.cache
-def load(name: str):
-    """Compile (or fetch from cache) the shader library ``<name>.metal``."""
+def load(name: str, defines: tuple[str, ...] = ()):
+    """Compile (or fetch from cache) the shader library ``<name>.metal``, with
+    each macro in `defines` set to 1."""
     if not torch.backends.mps.is_available():
         raise RuntimeError(
             f"MPS is not available on this machine; cannot compile Metal kernel '{name}'."
         )
-    return torch.mps.compile_shader(source(f"{name}.metal"))
+    macros = "".join(f"#define {macro} 1\n" for macro in defines)
+    return torch.mps.compile_shader(macros + source(f"{name}.metal"))
+
+
+def load_tile_kernel(library: str, kernel: str, tile_size: int):
+    """The rasterizer `kernel` that runs one thread per pixel of a tile.
+
+    How many threads a tile may have depends on the GPU and on how many
+    registers the kernel needs. On M1-class GPUs the block culling leaves too
+    few for 32x32 tiles, so those get the kernel without it: the same output,
+    more slowly.
+    """
+    threads = tile_size * tile_size
+    for defines in ((), ("NO_CULLING",)):
+        function = getattr(load(library, defines), kernel)
+        if threads <= function.max_threads_per_threadgroup:
+            return function
+    raise ValueError(
+        f"tile_size={tile_size} needs {threads} threads per tile, but this GPU "
+        f"allows {function.max_threads_per_threadgroup} for {kernel}"
+    )

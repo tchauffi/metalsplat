@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 
 from metalsplat.kernels import load as load_kernel
+from metalsplat.kernels import load_tile_kernel
 from metalsplat.ops._validate import (
     check_accumulator,
     check_float32,
@@ -69,8 +70,7 @@ class _RasterizeGaussiansImpl(torch.autograd.Function):
         height_padded = tiles_y * tile_size
 
         if n > 0 and width_padded > 0 and height_padded > 0:
-            lib = load_kernel("rasterize")
-            lib.rasterize_forward(
+            load_tile_kernel("rasterize", "rasterize_forward", tile_size)(
                 means2d_c,
                 conics_c,
                 opacities_c,
@@ -153,8 +153,7 @@ class _RasterizeGaussiansImpl(torch.autograd.Function):
         height_padded = ctx.tiles_y * ctx.tile_size
 
         if n > 0 and width_padded > 0 and height_padded > 0:
-            lib = load_kernel("rasterize")
-            lib.rasterize_backward(
+            load_tile_kernel("rasterize", "rasterize_backward", ctx.tile_size)(
                 means2d,
                 conics,
                 opacities,

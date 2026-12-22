@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 
-from metalsplat.kernels import load as load_kernel
+from metalsplat.kernels import load_tile_kernel
 from metalsplat.ops._validate import (
     check_accumulator,
     check_float32,
@@ -92,8 +92,7 @@ class _Rasterize2DGSImpl(torch.autograd.Function):
         height_padded = tiles_y * tile_size
 
         if n > 0 and width_padded > 0 and height_padded > 0:
-            lib = load_kernel("rasterize_2dgs")
-            lib.rasterize_2dgs_forward(
+            load_tile_kernel("rasterize_2dgs", "rasterize_2dgs_forward", tile_size)(
                 means2d_c,
                 transform_c,
                 normal_c,
@@ -204,8 +203,9 @@ class _Rasterize2DGSImpl(torch.autograd.Function):
         height_padded = ctx.tiles_y * ctx.tile_size
 
         if n > 0 and width_padded > 0 and height_padded > 0:
-            lib = load_kernel("rasterize_2dgs")
-            lib.rasterize_2dgs_backward(
+            load_tile_kernel(
+                "rasterize_2dgs", "rasterize_2dgs_backward", ctx.tile_size
+            )(
                 means2d,
                 transform,
                 normal,

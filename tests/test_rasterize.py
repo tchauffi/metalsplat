@@ -508,6 +508,13 @@ def test_block_culling_keeps_every_contributing_gaussian(tile_size):
         assert torch.allclose(a.grad.cpu(), b.grad, atol=2e-3, rtol=2e-2), name
 
 
+def test_a_tile_too_large_for_the_gpu_is_refused_clearly():
+    from metalsplat.kernels import load_tile_kernel
+
+    with pytest.raises(ValueError, match="tile_size=64 needs 4096 threads"):
+        load_tile_kernel("rasterize", "rasterize_forward", 64)
+
+
 def _brute_force_counts(means2d, depths, conics, opacities, valid, mask, w, h):
     """Per pixel, front to back: count the gaussians composited (alpha >=
     1/255, before the transmittance would fall below 1e-4)."""
