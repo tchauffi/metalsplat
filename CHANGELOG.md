@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tile once all its pixels have saturated. Lego, 245k gaussians,
   800x800: rasterize backward 12.4 -> 8.1 ms, forward 4.0 -> 3.5 ms, a
   training step 32.5 -> 27.9 ms. 2DGS backward 35.5 -> 28.3 ms.
+- 3DGS tile binning puts each gaussian only in the tiles its ellipse
+  overlaps, not every tile of its bounding rectangle, with bit-identical
+  renders. Lego, 245k gaussians, 800x800: 21% fewer (gaussian, tile)
+  pairs, a training step 23.5 -> 22.0 ms. Garden, 328k gaussians,
+  648x420: 16% fewer, 14.0 -> 13.5 ms.
 - `MCMCStrategy`'s position noise runs as one fused Metal kernel on MPS
   (`metalsplat.strategy.perturb_positions`), drawing its own normals from
   a seed taken from torch's generator: 7.4 -> 0.09 ms per step at 245k

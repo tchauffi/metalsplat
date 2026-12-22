@@ -261,10 +261,11 @@ CUDA kernels.
   approximation, and the resulting 2D conic (inverse covariance) and pixel
   radius. Forward and backward are both hand-written MSL kernels.
 - **`metalsplat/ops/tiling.py`** (Metal kernels, `kernels/tiling.metal`,
-  plus torch's sort): bins each gaussian's screen rectangle into
-  16x16-pixel tiles and sorts the (gaussian, tile) pairs by (tile, depth)
-  via a single packed sort key. Two small kernels count and emit the
-  pairs; the ordering itself is a generic sort, as in gsplat.
+  plus torch's sort): bins each gaussian into the 16x16-pixel tiles its
+  ellipse overlaps (2DGS: its screen rectangle) and sorts the (gaussian,
+  tile) pairs by (tile, depth) via a single packed sort key. Two small
+  kernels count and emit the pairs; the ordering itself is a generic
+  sort, as in gsplat.
 - **`metalsplat/ops/rasterize.py`** (Metal kernel, `kernels/rasterize.metal`):
   tile-based front-to-back alpha compositing. One thread per pixel, one
   threadgroup per tile. Backward accumulates per-gaussian gradients via
