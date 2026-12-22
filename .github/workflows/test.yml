@@ -7,12 +7,15 @@ on:
 
 jobs:
   pytest:
-    # Apple Silicon runner (M1+), free/unmetered on public repos.
-    # Note: MPS is unreliable on GitHub-hosted macOS runners, so
-    # MPS-only tests (guarded with torch.backends.mps.is_available())
-    # are expected to skip here rather than run. This job still
-    # catches import errors and exercises the CPU-only code paths.
-    runs-on: macos-14
+    # Apple Silicon runners, free on public repos. Their virtualised GPU runs
+    # the Metal kernels. The GPU tests skip themselves when MPS is missing, so
+    # the GPU check fails the job first: a green run means they really ran.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -24,5 +27,8 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
+      - name: Check the GPU
+        run: uv run python .github/check_gpu.py
+
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -rs
