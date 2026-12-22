@@ -128,6 +128,13 @@ class SparseAdam(torch.optim.Optimizer):
     different learning rates. The reference trains SH as two tensors --
     DC at `lr` and the higher bands at `lr / 20` -- while this package keeps
     them in one `raw_sh`; `sh_lr_scale` builds the matching multiplier.
+
+    A param group may also carry `rest_interval` (default 1), for an
+    (N, K, C) SH parameter: the DC coefficient is updated every step and the
+    higher bands only every `rest_interval` steps, at that many times the
+    learning rate and with bias correction counting their own updates (the
+    schedule of Taming 3DGS, arXiv 2406.15643). They then learn from one view
+    in `rest_interval`: steps are faster, at some cost in quality.
     """
 
     def __init__(
@@ -185,40 +192,90 @@ class SparseAdam(torch.optim.Optimizer):
 
                 state["step"] += 1
                 step = float(state["step"])
-                bias_correction1 = 1 - beta1**step
-                bias_correction2 = 1 - beta2**step
+                # (span of dim 1, lr factor, updates so far); None = all of it.
+                interval = self._rest_interval(group, p)
+                parts = [(None, 1, step)]
+                if interval > 1:
+                    parts = [((0, 1), 1, step)]
+                    if step % interval == 0:
+                        rest = (1, p.shape[1])
+                        parts.append((rest, interval, step / interval))
 
-                if self.fused and p.device.type == "mps" and p.dtype == torch.float32:
-                    self._step_fused(
-                        p, state, visible, lr_scale, lr / bias_correction1,
-                        bias_correction2, beta1, beta2, eps,
-                    )  # fmt: skip
-                    continue
-
-                if idx is None:
+                fused = (
+                    self.fused and p.device.type == "mps" and p.dtype == torch.float32
+                )
+                if not fused and idx is None:
                     idx = visible.nonzero(as_tuple=True)[0]
-                exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
-                grad = p.grad.index_select(0, idx)
-                avg = (
-                    exp_avg.index_select(0, idx).mul_(beta1).add_(grad, alpha=1 - beta1)
-                )
-                avg_sq = (
-                    exp_avg_sq.index_select(0, idx)
-                    .mul_(beta2)
-                    .addcmul_(grad, grad, value=1 - beta2)
-                )
-                exp_avg.index_copy_(0, idx, avg)
-                exp_avg_sq.index_copy_(0, idx, avg_sq)
+                for span, lr_factor, updates in parts:
+                    apply, rows = (
+                        (self._step_fused, visible)
+                        if fused
+                        else (self._step_torch, idx)
+                    )
+                    apply(
+                        p, state, rows, lr_scale,
+                        lr * lr_factor / (1 - beta1**updates),
+                        1 - beta2**updates, beta1, beta2, eps, span,
+                    )  # fmt: skip
 
-                denom = (avg_sq / bias_correction2).sqrt_().add_(eps)
-                update = avg.div(denom).mul_(lr / bias_correction1)
-                if lr_scale is not None:
-                    update.mul_(lr_scale)
-                p.index_copy_(0, idx, p.index_select(0, idx) - update)
+    @staticmethod
+    def _rest_interval(group: dict, p: torch.Tensor) -> int:
+        interval = int(group.get("rest_interval", 1))
+        if interval < 1:
+            raise ValueError(f"rest_interval must be at least 1, got {interval}")
+        # Without a coefficient dimension above DC there is nothing to defer.
+        return interval if p.dim() == 3 and p.shape[1] > 1 else 1
+
+    def updates_rest(self) -> bool:
+        """Whether the next `step` updates the SH bands above DC. Pass it as
+        `render(sh_rest_grad=...)` to skip their gradient when it does not."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                interval = self._rest_interval(group, p)
+                step = float(self.state[p]["step"]) if p in self.state else 0.0
+                if interval > 1 and (step + 1) % interval != 0:
+                    return False
+        return True
+
+    @staticmethod
+    def _step_torch(
+        p, state, idx, lr_scale, step_size, bias_correction2, beta1, beta2, eps, span
+    ) -> None:
+        grad, exp_avg, exp_avg_sq = p.grad, state["exp_avg"], state["exp_avg_sq"]
+        if span is not None:
+            part = slice(*span)
+            if lr_scale is not None:
+                lr_scale = torch.as_tensor(lr_scale).expand(p.shape[1:])[part]
+            p, grad = p[:, part], grad[:, part]
+            exp_avg, exp_avg_sq = exp_avg[:, part], exp_avg_sq[:, part]
+        grad = grad.index_select(0, idx)
+        avg = exp_avg.index_select(0, idx).mul_(beta1).add_(grad, alpha=1 - beta1)
+        avg_sq = (
+            exp_avg_sq.index_select(0, idx)
+            .mul_(beta2)
+            .addcmul_(grad, grad, value=1 - beta2)
+        )
+        exp_avg.index_copy_(0, idx, avg)
+        exp_avg_sq.index_copy_(0, idx, avg_sq)
+
+        denom = (avg_sq / bias_correction2).sqrt_().add_(eps)
+        update = avg.div(denom).mul_(step_size)
+        if lr_scale is not None:
+            update.mul_(lr_scale)
+        p.index_copy_(0, idx, p.index_select(0, idx) - update)
 
     @staticmethod
     def _step_fused(
-        p, state, visible, lr_scale, step_size, bias_correction2, beta1, beta2, eps
+        p,
+        state,
+        visible,
+        lr_scale,
+        step_size,
+        bias_correction2,
+        beta1,
+        beta2,
+        eps,
+        span,
     ) -> None:
         from metalsplat.kernels import load as load_kernel
 
@@ -227,6 +284,10 @@ class SparseAdam(torch.optim.Optimizer):
         if total == 0:
             return
         d = total // n
+        first, end = 0, d
+        if span is not None:
+            width = d // p.shape[1]
+            first, end = span[0] * width, span[1] * width
         # The kernel writes these in place, so they must be the very tensors
         # the caller holds, not contiguous copies of them.
         for name, t in (
@@ -258,9 +319,9 @@ class SparseAdam(torch.optim.Optimizer):
 
         load_kernel("adam").sparse_adam_step(
             p, grad, state["exp_avg"], state["exp_avg_sq"], mask, scale,
-            has_scale, d, total, float(step_size), float(bias_correction2),
+            has_scale, d, first, end - first, float(step_size), float(bias_correction2),
             float(beta1), float(beta2), float(eps),
-            threads=total,
+            threads=n * (end - first),
         )  # fmt: skip
 
 

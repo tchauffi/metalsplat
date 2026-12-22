@@ -1,10 +1,16 @@
 """Adam state surviving a change in gaussian count, and SparseAdam."""
 
+import pytest
 import torch
 
 from metalsplat.densify import densify_and_prune, prune_low_opacity
 from metalsplat.gaussians import GaussianModel
-from metalsplat.optim import NEW_GAUSSIAN, SparseAdam, migrate_optimizer_state
+from metalsplat.optim import (
+    NEW_GAUSSIAN,
+    SparseAdam,
+    migrate_optimizer_state,
+    sh_lr_scale,
+)
 
 
 def _model(n=10):
@@ -275,3 +281,84 @@ def test_sparse_adam_lr_scale_scales_the_update_per_coefficient():
     # First Adam step moves every element by ~lr, times its scale.
     assert torch.allclose(sh[:, 0], torch.full((3, 3), -0.1), atol=1e-6)
     assert torch.allclose(sh[:, 1:], torch.full((3, 3, 3), -0.005), atol=1e-6)
+
+
+mps = pytest.mark.skipif(
+    not torch.backends.mps.is_available(), reason="MPS not available"
+)
+SH_DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
+
+
+def _run_sh(interval, device="cpu", steps=12, fused=True, grads=None):
+    """SparseAdam over one (N, 16, 3) SH parameter; yields it after each step."""
+    g = torch.Generator().manual_seed(0)
+    p = torch.nn.Parameter(torch.randn(50, 16, 3, generator=g).to(device))
+    opt = SparseAdam(
+        [{"params": [p], "lr": 0.01, "lr_scale": sh_lr_scale(p),
+          "rest_interval": interval}],
+        fused=fused,
+    )  # fmt: skip
+    history = [p.detach().cpu().clone()]
+    for _ in range(steps):
+        p.grad = torch.randn(50, 16, 3, generator=g).to(device)
+        visible = torch.rand(50, generator=g) > 0.3
+        opt.step(visible.to(device))
+        history.append(p.detach().cpu().clone())
+    return history
+
+
+@pytest.mark.parametrize("device", SH_DEVICES)
+def test_rest_interval_updates_dc_every_step_and_the_rest_every_nth(device):
+    every, fourth = _run_sh(1, device), _run_sh(4, device)
+    for step in range(1, 13):
+        # DC is untouched by the interval.
+        assert torch.equal(fourth[step][:, 0], every[step][:, 0])
+        moved = not torch.equal(fourth[step][:, 1:], fourth[step - 1][:, 1:])
+        assert moved == (step % 4 == 0)
+
+
+@pytest.mark.parametrize("device", SH_DEVICES)
+def test_rest_interval_is_adam_on_the_steps_it_keeps(device):
+    # The rest bands must follow plain Adam run on every 3rd gradient at 3x
+    # the rate, with bias correction counting those updates only.
+    got = _run_sh(3, device, steps=12)[-1][:, 1:]
+    g = torch.Generator().manual_seed(0)
+    p = torch.nn.Parameter(torch.randn(50, 16, 3, generator=g))
+    q = torch.nn.Parameter(p.detach()[:, 1:].clone())
+    opt = SparseAdam([q], lr=0.01 / 20 * 3)
+    for step in range(1, 13):
+        grad, visible = torch.randn(50, 16, 3, generator=g), torch.rand(50, generator=g)
+        if step % 3 == 0:
+            q.grad = grad[:, 1:]
+            opt.step(visible > 0.3)
+    torch.testing.assert_close(got, q.detach(), rtol=1e-5, atol=1e-6)
+
+
+@mps
+def test_rest_interval_fused_matches_torch():
+    for a, b in zip(_run_sh(4, "mps"), _run_sh(4, "mps", fused=False), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+
+
+def test_updates_rest_follows_the_schedule_across_densification():
+    p = torch.nn.Parameter(torch.zeros(5, 4, 3))
+
+    def make(q):
+        return SparseAdam([{"params": [q], "lr": 0.01, "rest_interval": 3}])
+
+    opt, due = make(p), []
+    for step in range(1, 10):
+        due.append(opt.updates_rest())
+        p.grad = torch.ones_like(p)
+        opt.step(torch.ones(5, dtype=torch.bool))
+        if step == 4:  # a densify round rebuilds the optimizer mid-interval
+            q = torch.nn.Parameter(p.detach().clone())
+            opt, p = migrate_optimizer_state(opt, make(q), torch.arange(5)), q
+    assert due == [False, False, True] * 3
+    assert SparseAdam([torch.nn.Parameter(torch.zeros(5, 4, 3))]).updates_rest()
+
+
+def test_rest_interval_must_be_positive():
+    p = torch.nn.Parameter(torch.zeros(5, 4, 3))
+    with pytest.raises(ValueError, match="rest_interval"):
+        SparseAdam([{"params": [p], "rest_interval": 0}]).updates_rest()

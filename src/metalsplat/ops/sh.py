@@ -107,7 +107,7 @@ def eval_sh(
 
 class _SHColors(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, sh_coeffs, means, cam_position, active_degree):
+    def forward(ctx, sh_coeffs, means, cam_position, active_degree, rest_grad):
         n, num_coeffs = sh_coeffs.shape[:2]
         sh_c, means_c = sh_coeffs.contiguous(), means.contiguous()
         cam = cam_position.contiguous()
@@ -118,6 +118,7 @@ class _SHColors(torch.autograd.Function):
             )
         ctx.save_for_backward(sh_c, means_c, cam)
         ctx.active_degree = active_degree
+        ctx.rest_grad = rest_grad
         return out
 
     @staticmethod
@@ -130,9 +131,10 @@ class _SHColors(torch.autograd.Function):
         if n > 0:
             load_kernel("sh").sh_colors_backward(
                 sh_c, means_c, grad_color.contiguous(), cam,
-                int(ctx.active_degree), int(num_coeffs), d_sh, d_means, threads=n,
+                int(ctx.active_degree), int(num_coeffs), bool(ctx.rest_grad),
+                d_sh, d_means, threads=n,
             )  # fmt: skip
-        return d_sh, d_means, None, None
+        return d_sh, d_means, None, None, None
 
 
 def sh_colors(
@@ -140,6 +142,7 @@ def sh_colors(
     means: torch.Tensor,
     cam_position: torch.Tensor,
     active_degree: int,
+    rest_grad: bool = True,
 ) -> torch.Tensor:
     """View-dependent colour of each gaussian seen from `cam_position`:
     `max(eval_sh(sh_coeffs, normalize(means - cam_position)) + 0.5, 0)`,
@@ -147,6 +150,9 @@ def sh_colors(
 
     sh_coeffs: (N, K, 3); means: (N, 3); cam_position: (3,) -> (N, 3).
     Gradients flow to `sh_coeffs` and `means` (through the view direction).
+    With `rest_grad=False` the gradient of every coefficient but the first
+    (DC) is zero, for a step that will not update them; the colours and the
+    other gradients are unchanged.
     """
     require_mps("sh_coeffs", sh_coeffs.device)
     n = sh_coeffs.shape[0]
@@ -160,4 +166,4 @@ def sh_colors(
             f"coefficients per channel, but sh_coeffs holds {sh_coeffs.shape[1]} "
             f"(degree {stored_degree})"
         )
-    return _SHColors.apply(sh_coeffs, means, cam_position, active_degree)
+    return _SHColors.apply(sh_coeffs, means, cam_position, active_degree, rest_grad)

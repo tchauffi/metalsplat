@@ -168,6 +168,14 @@ def main() -> None:
         default=MCMC_CAP_MAX,
         help="with --strategy mcmc: the gaussian budget (default %(default)d)",
     )
+    parser.add_argument(
+        "--sh-interval",
+        type=int,
+        default=1,
+        help="update the SH bands above DC only every N steps, as Taming 3DGS "
+        "does with 16: 7-9%% faster training, up to 0.3 dB lower PSNR "
+        "(default %(default)d)",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -227,6 +235,7 @@ def main() -> None:
                     "params": [m.raw_sh],
                     "lr": LR_SH,
                     "lr_scale": sh_lr_scale(m.raw_sh),
+                    "rest_interval": args.sh_interval,
                 },
                 {"params": [m.raw_opacities], "lr": LR_OPACITY},
             ]
@@ -287,6 +296,7 @@ def main() -> None:
             background=background,
             return_aux=True,
             abs_grad_accum=state.grad_accum if strategy.needs_grad_accum else None,
+            sh_rest_grad=state.optimizer.updates_rest(),
         )
         loss = gaussian_splatting_loss(
             aux.image, target, lambda_dssim=LAMBDA_DSSIM
@@ -357,6 +367,7 @@ def main() -> None:
         "strategy": args.strategy,
         "mcmc_cap_max": args.cap_max if args.strategy == "mcmc" else None,
         "downscale": args.downscale,
+        "sh_interval": args.sh_interval,
         "means_lr": [lr_means_init, lr_means_final],
         "resolution": [cam0.img_width, cam0.img_height],
         "num_test_views": len(psnrs),

@@ -276,6 +276,7 @@ kernel void sh_colors_backward(
     device const float* cam,             // (3,) camera position
     constant int& active_degree,
     constant int& num_coeffs,
+    constant bool& rest_grad,             // false: only the DC coefficient's
     device float* d_sh,                   // (N, num_coeffs, 3), every entry written
     device float* d_means,                 // (N, 3), written (not accumulated)
     uint gid [[thread_position_in_grid]])
@@ -297,7 +298,7 @@ kernel void sh_colors_backward(
 
     float3 d_dir = float3(0.0);
     for (int k = 0; k < k_end; k++) {
-        d_c[k] = packed_float3(b[k] * g);
+        d_c[k] = packed_float3(k == 0 || rest_grad ? b[k] * g : float3(0.0));
         d_dir += dot(float3(c[k]), g) * db[k];
     }
     for (int k = k_end; k < num_coeffs; k++) d_c[k] = packed_float3(0.0);

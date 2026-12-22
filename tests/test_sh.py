@@ -272,3 +272,28 @@ def test_sh_colors_matches_the_unfused_composition(stored, active):
     # means no gradient at all, the kernel zeros.
     want = ref_in[1].grad if ref_in[1].grad is not None else torch.zeros_like(means)
     torch.testing.assert_close(mps_in[1].grad.cpu(), want, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+@pytest.mark.parametrize("degree", [1, 3])
+def test_rest_grad_false_zeroes_only_the_bands_above_dc(degree):
+    from metalsplat.ops.sh import sh_colors
+
+    g = torch.Generator().manual_seed(degree)
+    sh = torch.randn(200, (degree + 1) ** 2, 3, generator=g).to("mps")
+    means = torch.randn(200, 3, generator=g).to("mps")
+    cam = torch.tensor([0.0, 0.0, 5.0], device="mps")
+    w = torch.randn(200, 3, generator=g).to("mps")
+
+    def run(rest_grad):
+        c, m = sh.clone().requires_grad_(), means.clone().requires_grad_()
+        out = sh_colors(c, m, cam, degree, rest_grad=rest_grad)
+        (out * w).sum().backward()
+        return out.detach(), c.grad, m.grad
+
+    full, dc = run(True), run(False)
+    assert torch.equal(dc[0], full[0])  # same colours
+    assert torch.equal(dc[2], full[2])  # same gradient to the means
+    assert torch.equal(dc[1][:, 0], full[1][:, 0])
+    assert full[1][:, 1:].abs().max() > 0
+    assert (dc[1][:, 1:] == 0).all()
