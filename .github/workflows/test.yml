@@ -7,9 +7,9 @@ on:
 
 jobs:
   pytest:
-    # Apple Silicon runners, free on public repos. Most of the tests need a
-    # working GPU (MPS) and skip themselves without one, so the job reports
-    # whether the runner's GPU works and how many tests were skipped.
+    # Apple Silicon runners, free on public repos. Their virtualised GPU runs
+    # the Metal kernels. The GPU tests skip themselves when MPS is missing, so
+    # the GPU check fails the job first: a green run means they really ran.
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +28,6 @@ jobs:
         run: uv sync
 
       - name: Check the GPU
-        continue-on-error: true
         run: uv run python .github/check_gpu.py
 
       - name: Run tests
