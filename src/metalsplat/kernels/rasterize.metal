@@ -36,6 +36,9 @@ inline float edge_q(float dx, float lo, float hi, float a, float b, float c) {
 // False only if alpha < 1/255 everywhere in the rectangle [lo, hi]. With the
 // mean outside it, the quadratic form is smallest on one of the four edges.
 inline bool touches_block(float2 mean, float3 cn, float opacity, float2 lo, float2 hi) {
+#if NO_CULLING
+    return true;
+#endif
     float2 l = lo - mean, h = hi - mean;
     if (all(l <= 0.0) && all(h >= 0.0)) return true;
     float t = 2.0 * log(255.0 * opacity);  // alpha >= 1/255 iff q <= t
