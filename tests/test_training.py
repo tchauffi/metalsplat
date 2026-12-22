@@ -4,7 +4,11 @@ import torch
 from metalsplat.gaussians import GaussianModel
 from metalsplat.gaussians_2dgs import Gaussian2DModel
 from metalsplat.optim import NEW_GAUSSIAN, SparseAdam
-from metalsplat.training import GaussianTrainingState, estimate_scene_scale
+from metalsplat.training import (
+    GaussianTrainingState,
+    estimate_scene_scale,
+    morton_order,
+)
 
 
 def _make_optimizer(m):
@@ -78,3 +82,49 @@ def test_record_visibility_counts_steps_seen():
     state.record_visibility(torch.tensor([True, False, True, False, False]))
     state.record_visibility(torch.tensor([True, True, False, False, False]))
     assert state.grad_count.tolist() == [2.0, 1.0, 1.0, 0.0, 0.0]
+
+
+def test_morton_order_visits_every_octant_in_turn():
+    g = torch.Generator().manual_seed(0)
+    points = torch.rand(4000, 3, generator=g)
+    points[0] = torch.tensor([1e6, -1e6, 0.0])  # must not flatten the rest
+    order = morton_order(points)
+    assert torch.equal(order.sort().values, torch.arange(4000))
+    # Consecutive points are far closer together than in random order.
+    p = points[order][(order != 0)]
+    ordered = (p[1:] - p[:-1]).norm(dim=-1).mean()
+    q = points[1:]
+    assert ordered < 0.2 * (q[1:] - q[:-1]).norm(dim=-1).mean()
+    assert morton_order(points[:1]).tolist() == [0]
+    assert morton_order(points[:0]).tolist() == []
+
+
+@pytest.mark.parametrize("model_cls", [GaussianModel, Gaussian2DModel])
+def test_sort_by_position_moves_everything_together(model_cls):
+    n = 60
+    state = _stepped_state(model_cls, n=n, track_pixel_count=True)
+    tag = torch.arange(n, dtype=torch.float32)
+    state.filter_3d = tag.clone()
+    state.grad_accum, state.grad_count, state.pixel_count = tag + 1, tag + 2, tag + 3
+    rows = {k: v.detach().clone() for k, v in state.model.raw_rows().items()}
+    opt = state.optimizer
+    moments = [
+        (opt.state[p]["exp_avg"].clone(), opt.state[p]["exp_avg_sq"].clone())
+        for p in state.model.parameters()
+    ]
+    steps = [float(opt.state[p]["step"]) for p in state.model.parameters()]
+
+    state.sort_by_position()
+
+    order = state.filter_3d.long()
+    assert not torch.equal(order, torch.arange(n))
+    assert torch.equal(order.sort().values, torch.arange(n))
+    for k, v in state.model.raw_rows().items():
+        assert torch.equal(v.detach(), rows[k][order])
+    for p, (m, v), s in zip(state.model.parameters(), moments, steps, strict=True):
+        assert torch.equal(state.optimizer.state[p]["exp_avg"], m[order])
+        assert torch.equal(state.optimizer.state[p]["exp_avg_sq"], v[order])
+        assert float(state.optimizer.state[p]["step"]) == s
+    assert torch.equal(state.grad_accum, order + 1.0)
+    assert torch.equal(state.grad_count, order + 2.0)
+    assert torch.equal(state.pixel_count, order + 3.0)

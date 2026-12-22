@@ -471,3 +471,23 @@ def test_fastgs_prunes_on_the_papers_schedule():
     for step in range(15_000, 30_001, 1000):
         strategy.step(state, step, lr_means=0.0)
     assert calls == [18_000, 21_000, 24_000, 27_000]
+
+
+@pytest.mark.parametrize("name", ["default", "mcmc"])
+def test_strategies_sort_the_gaussians_periodically(name, monkeypatch):
+    from metalsplat.strategy import DefaultStrategy, MCMCStrategy
+
+    calls = []
+    monkeypatch.setattr(
+        GaussianTrainingState, "sort_by_position", lambda self: calls.append(1)
+    )
+    model = GaussianModel(torch.randn(20, 3))
+    state = GaussianTrainingState(model, _make_optimizer)
+    strategy = (
+        DefaultStrategy(split_scale=0.1, densify_stop=0, prune_start=10**9)
+        if name == "default"
+        else MCMCStrategy(cap_max=20, noise_lr=0.0, refine_stop=0)
+    )
+    for step in (1, 999, 1000, 1001, 2000):
+        strategy.step(state, step, lr_means=0.0)
+    assert len(calls) == 2
