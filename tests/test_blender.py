@@ -51,6 +51,17 @@ def test_blender_alpha_composited_over_background(tmp_path):
     assert torch.allclose(img[0, 0], expected, atol=1 / 255)
 
 
+def test_image_on_another_background(tmp_path):
+    _write_scene(tmp_path, np.eye(4))
+    scene = load_blender_scene(tmp_path, "train")
+    background = torch.tensor([0.2, 0.9, 0.4])
+    a = 128 / 255
+    expected = a * torch.tensor([1.0, 0.0, 0.0]) + (1 - a) * background
+    got = scene.image_on(0, background)
+    assert got.shape == (16, 16, 3)
+    assert torch.allclose(got, expected.expand(16, 16, 3), atol=1 / 255)
+
+
 def test_random_init_points_in_bounds():
     pts, cols = random_init_points(1000, bound=1.3)
     assert pts.shape == (1000, 3) and cols.shape == (1000, 3)

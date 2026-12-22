@@ -461,7 +461,14 @@ reduction.
 uv run python examples/train_garden_2dgs.py
 ```
 
-Same COLMAP scene and loader as the 3DGS script, starting from the 2DGS
+For a NeRF-Synthetic scene, on random background colours so that no splats
+pose as the background (lego: 33.57 dB with 84k surfels in 7 minutes):
+
+```bash
+uv run python examples/train_blender_2dgs.py --data path/to/nerf_synthetic/lego
+```
+
+The garden script uses the same COLMAP scene and loader as the 3DGS one, starting from the 2DGS
 paper's own hyperparameters (read off the reference implementation's
 `OptimizationParams` and `train.py`): `lambda_dssim=0.2`,
 `lambda_normal=0.05`, SH degree 3 grown one band at a time, adaptive

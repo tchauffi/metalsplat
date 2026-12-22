@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `examples/train_blender_2dgs.py`: 2DGS on NeRF-Synthetic scenes, trained
+  on random background colours. Lego: 33.57 dB with 84k gaussians.
+- `load_blender_scene` keeps each image's transparency (`BlenderScene.alphas`),
+  and `BlenderScene.image_on` composites a view on any background colour.
 - `metalsplat.training.surface_aligned_quats`: initial 2DGS orientations
   that lay each disk flat on the point cloud around it, used by
   `train_garden_2dgs.py`. Garden: 301k -> 238k gaussians at the same quality

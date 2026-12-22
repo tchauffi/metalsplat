@@ -43,6 +43,19 @@ class BlenderScene:
     cameras: list[Camera]
     images: ImageStore  # indexes to (H, W, 3) float32 in [0, 1], aligned with `cameras`
     image_names: list[str]
+    alphas: ImageStore  # indexes to (H, W, 1) float32 opacity in [0, 1]
+    background: tuple[float, float, float]  # what `images` are composited on
+
+    def image_on(self, index: int, background: torch.Tensor) -> torch.Tensor:
+        """Image `index` composited on `background`, a (3,) colour.
+
+        Training against a new random colour each step keeps splats from
+        posing as the background: on a fixed white one, white splats floating
+        around the object cost nothing, and 2DGS's normal loss rewards them.
+        """
+        image = self.images[index]
+        change = background.to(image) - image.new_tensor(self.background)
+        return image + change * (1.0 - self.alphas[index])
 
 
 def load_blender_scene(
@@ -62,6 +75,7 @@ def load_blender_scene(
 
     cameras: list[Camera] = []
     images: list[torch.Tensor] = []
+    alphas: list[torch.Tensor] = []
     names: list[str] = []
     for frame in meta["frames"]:
         path = scene_root / frame["file_path"]
@@ -99,9 +113,16 @@ def load_blender_scene(
             ).to(device)
         )
         images.append(torch.from_numpy(rgb_u8).to(device))
+        alphas.append(torch.from_numpy(np.array(pil)[..., 3:]).to(device))
         names.append(path.name)
 
-    return BlenderScene(cameras=cameras, images=ImageStore(images), image_names=names)
+    return BlenderScene(
+        cameras=cameras,
+        images=ImageStore(images),
+        image_names=names,
+        alphas=ImageStore(alphas),
+        background=background,
+    )
 
 
 def random_init_points(
