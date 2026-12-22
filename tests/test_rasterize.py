@@ -513,3 +513,61 @@ def test_count_contributions_matches_brute_force():
     want = _brute_force_counts(means2d, depths, conics, opacities, valid, mask, w, h)
     assert want.sum() > 100 and want[5] == 0
     assert torch.equal(got.long(), want)
+
+
+def _wide_scene(n, w, h, seed):
+    """Broad, faint gaussians: each covers most of the image, so it is
+    composited by many pixels of every SIMD group and nothing saturates."""
+    g = torch.Generator().manual_seed(seed)
+    means2d = torch.rand(n, 2, generator=g) * torch.tensor([w, h])
+    depths = torch.rand(n, generator=g) * 5.0 + 1.0
+    s = torch.rand(n, 2, generator=g) * 6.0 + 4.0
+    conics = torch.stack([1 / s[:, 0] ** 2, torch.zeros(n), 1 / s[:, 1] ** 2], dim=-1)
+    opacities = torch.rand(n, generator=g) * 0.04 + 0.01
+    colors = torch.rand(n, 3, generator=g)
+    return means2d, depths, conics, opacities, colors, 4 * s.amax(-1), torch.ones(n)
+
+
+def _mps_grads(scene, w, h, weight, tile_size):
+    means2d, depths, conics, opacities, colors, radii, valid = (
+        t.to("mps") for t in scene
+    )
+    leaves = [t.requires_grad_() for t in (means2d, conics, opacities, colors)]
+    accum = torch.zeros(means2d.shape[0], device="mps")
+    image = rasterize_gaussians(
+        means2d, depths, conics, opacities, colors, radii, valid, w, h,
+        tile_size=tile_size, abs_grad_accum=accum,
+    )  # fmt: skip
+    grads = torch.autograd.grad(image, leaves, weight.to("mps"))
+    return [t.cpu() for t in (*grads, accum)]
+
+
+@pytest.mark.parametrize("n", [47, 48, 49, 96, 97])
+def test_backward_at_the_batch_boundaries_matches_reference(n):
+    # A single 16x16 tile whose list straddles the backward's batches of 48.
+    scene = _wide_scene(n, 16, 16, seed=n)
+    weight = torch.randn(16, 16, 3, generator=torch.Generator().manual_seed(1))
+    got = _mps_grads(scene, 16, 16, weight, tile_size=16)
+
+    means2d, depths, conics, opacities, colors, _, valid = (t.double() for t in scene)
+    leaves = [t.requires_grad_() for t in (means2d, conics, opacities, colors)]
+    image = rasterize_gaussians_ref(
+        means2d, depths, conics, opacities, colors, valid, 16, 16
+    )
+    want = torch.autograd.grad(image, leaves, weight.double())
+    for g, w in zip(got, want):
+        assert (w != 0).any(-1).all() if w.dim() == 2 else (w != 0).all()
+        atol = 1e-4 * w.abs().max().item()
+        torch.testing.assert_close(g.double(), w, rtol=0, atol=atol)
+
+
+def test_backward_merged_and_unmerged_tiles_agree():
+    # tile_size 32 has 32 SIMD groups, too many to merge in threadgroup
+    # memory; every gradient, and the AbsGS signal, must agree with 16's.
+    scene = _wide_scene(200, 70, 45, seed=3)
+    weight = torch.randn(45, 70, 3, generator=torch.Generator().manual_seed(2))
+    merged = _mps_grads(scene, 70, 45, weight, tile_size=16)
+    unmerged = _mps_grads(scene, 70, 45, weight, tile_size=32)
+    assert (merged[-1] > 0).all()
+    for a, b in zip(merged, unmerged, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-5 * b.abs().max().item())
