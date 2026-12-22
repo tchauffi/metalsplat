@@ -1,3 +1,4 @@
+import dataclasses
 import math
 
 import pytest
@@ -5,6 +6,7 @@ import torch
 
 from metalsplat.camera import Camera
 from metalsplat.losses import (
+    _normal_consistency_torch,
     distortion_loss,
     gaussian_splatting_loss,
     normal_consistency_loss,
@@ -361,3 +363,37 @@ def test_psnr_clamps_the_prediction():
     expected = -10.0 * math.log10(0.25 * 3 / pred.numel())
     assert psnr(pred, target).item() == pytest.approx(expected, rel=1e-5)
     assert psnr(target, target).item() == float("inf")
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_fused_normal_consistency_matches_torch():
+    """Value and gradients against the PyTorch version, on an uneven image
+    with a rotated camera, partial coverage and an entirely uncovered patch."""
+    g = torch.Generator().manual_seed(0)
+    h, w = 23, 37
+    q, _ = torch.linalg.qr(torch.randn(3, 3, generator=g))
+    camera = Camera(
+        R_wc=q * torch.sign(torch.linalg.det(q)), t_wc=torch.zeros(3),
+        fx=40.0, fy=44.0, cx=17.0, cy=12.5, img_width=w, img_height=h,
+    )  # fmt: skip
+    alpha = torch.rand(h, w, generator=g) * 0.8 + 0.2
+    alpha[5:12, 8:20] = 0.0
+    depth = alpha * (3.0 + 0.3 * torch.rand(h, w, generator=g))
+    normal = torch.randn(h, w, 3, generator=g) * alpha[..., None]
+
+    def run(loss_fn, device, dtype):
+        cam = dataclasses.replace(
+            camera,
+            R_wc=camera.R_wc.to(device, dtype),
+            t_wc=camera.t_wc.to(device, dtype),
+        )
+        n, d = (x.to(device, dtype).requires_grad_() for x in (normal, depth))
+        loss = loss_fn(n, d, alpha.to(device, dtype), cam)
+        (3.0 * loss).backward()
+        return [x.detach().cpu().double() for x in (loss, n.grad, d.grad)]
+
+    want = run(_normal_consistency_torch, "cpu", torch.float64)
+    got = run(normal_consistency_loss, "mps", torch.float32)
+    for name, a, b in zip(("loss", "d_normal", "d_depth"), got, want):
+        assert torch.isfinite(a).all(), name
+        assert (a - b).norm() <= 1e-4 * b.norm(), name

@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `examples/profile_step_2dgs.py`: times every stage of a 2DGS training
+  step, as `profile_step.py` does for 3DGS.
+
 ### Changed
 
+- A 2DGS training step is 1.8x faster: 26.1 -> 14.1 ms on garden (383k
+  gaussians, 648x420), with bit-identical render outputs. The rasterizer
+  skips the splats that cannot reach each 8x4 pixel block (forward +
+  backward 15.3 -> 6.9 ms, a render 7.4 -> 4.5 ms), and
+  `normal_consistency_loss` runs as one fused Metal kernel each way on MPS
+  (both regularizers 5.0 -> 0.9 ms).
 - The 3DGS rasterizer skips, for each 8x4 pixel block of a tile, the
   gaussians that cannot reach that block, forward and backward, with
   bit-identical images. Lego (245k gaussians, 800x800): a training step

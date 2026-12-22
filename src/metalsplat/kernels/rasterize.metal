@@ -8,6 +8,8 @@
 #include <metal_atomic>
 using namespace metal;
 
+#include "tile_block.metal"
+
 inline float gaussian_alpha(float2 d, float a, float b, float c, float opacity, thread float& power_out) {
     float power = -0.5 * (a * d.x * d.x + 2.0 * b * d.x * d.y + c * d.y * d.y);
     power_out = power;
@@ -22,15 +24,6 @@ inline float gaussian_alpha(float2 d, float a, float b, float c, float opacity, 
 // gaussians that can reach the block. The per-pixel alpha test is unchanged
 // and the block test errs towards keeping, so the image is bit-identical.
 // Lego, 245k gaussians, 800x800: forward + backward + loss 14.3 -> 12.5 ms.
-
-// Pixel of a 16x16 tile for thread `idx`, numbered block by block: 32
-// consecutive threads (a SIMD group) cover 8x4 pixels, not a 16x2 strip.
-// Other tile sizes keep Metal's order; the culling is correct for any order.
-inline uint2 tile_pixel(uint idx, uint2 local_pos, int tile_size) {
-    if (tile_size != 16) return local_pos;
-    return uint2((idx & 7u) + ((idx >> 5) & 1u) * 8u,
-                 ((idx >> 3) & 3u) + ((idx >> 6) & 3u) * 4u);
-}
 
 // Minimum over dy in [lo, hi] of a dx^2 + 2b dx dy + c dy^2, less a margin for
 // the cancellation between its terms.
