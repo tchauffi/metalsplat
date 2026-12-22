@@ -154,7 +154,10 @@ def test_fused_training_loss_matches_torch(shape):
     want = run(pred.to("mps"), target.to("mps"), False)
     got = run(pred.to("mps"), target.to("mps"), True)
     torch.testing.assert_close(got[0], want[0], rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(got[1], want[1], rtol=1e-4, atol=1e-9)
+    # Relative to the largest gradient: it scales as 1/numel, and where L1's is
+    # zero what is left of SSIM's cancels down to rounding noise.
+    atol = 5e-6 * want[1].abs().max().item()
+    torch.testing.assert_close(got[1], want[1], rtol=0, atol=atol)
 
 
 def test_fused_ssim_and_l1_each_alone():
