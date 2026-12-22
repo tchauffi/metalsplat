@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+Training steps are 3.5-4.6x faster than in 0.3.0 and renders 1.5x faster.
+Existing code keeps working unchanged; a hand-written training loop should
+also call `GaussianTrainingState.sort_by_position` every 1000 steps for the
+last 2-5%. Same trained models, views and loss, on an M3 Pro:
+
+| | Training step | Render |
+|---|---|---|
+| lego, 245k gaussians, 800x800 | 65.6 -> 16.6 ms | 124 -> 185 fps |
+| garden, 328k gaussians, 648x420 | 37.2 -> 10.5 ms | 187 -> 287 fps |
+| garden, 328k gaussians, 1297x840 | 76.9 -> 16.7 ms | 119 -> 186 fps |
+
+The figures in the entries below were each measured against the code just
+before that change.
+
 ### Added
 
 - NeRF-Synthetic ("Blender") scene loader (`metalsplat.data.load_blender_scene`,
@@ -114,6 +130,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible-row count that changes every step, and MPS caches a compiled
   graph per shape. The fused kernel has no shape-dependent ops.
 
+### Security
+
+- The lock file moves Pillow from 12.3.0 to 13.0.0, which fixes several
+  published vulnerabilities, some of them in reading crafted images (#31).
+  The minimum version is still 12.3.0, so existing installs need
+  `pip install -U pillow`.
+
+## [0.3.0] - 2026-09-29
+
+Bug fixes, and training aligned with the reference 3DGS and 2DGS
+implementations.
+
+### Added
+
+- `metalsplat.training.GaussianTrainingState`: keeps the model, optimizer,
+  densification accumulators and 3D filter consistent through every
+  densify, seed and prune.
+- `SparseAdam` param groups take `lr_scale`; `sh_lr_scale` gives the SH
+  bands above DC 1/20 of the DC learning rate, as the reference does.
+- `metalsplat.losses.psnr`, which clamps predictions to [0, 1] like the
+  reference evaluation.
+- `densify_and_prune` can prune gaussians that are too large in world or
+  screen space (`max_world_size`, `max_screen_size`), and `RenderAux`
+  exposes the projected radii.
+- `save_ply(filter_3d=...)` bakes the Mip-Splatting 3D filter into the file.
+- Seeding, pruning and cleanup accept 2DGS models too.
+
+### Changed
+
+- SH colour is clamped at 0, as in the reference rasterizer.
+- Densification splits and clones before it prunes, keeps pruning once
+  `max_points` is reached, and never exceeds that cap.
+- 2DGS splats are binned by their exact screen footprint: identical renders
+  on the trained garden model, 2x faster. `project_gaussians_2dgs` returns
+  rectangles instead of radii and conics, `rasterize_gaussians_2dgs` takes
+  them, and `eps2d` is gone from `render_2dgs`.
+- `reset_opacity` takes the optimizer and zeroes the opacity's Adam moments.
+- The garden scripts use the reference learning rates, split size and
+  world-size pruning, and derive camera-based quantities from the training
+  views only.
+- `KMP_DUPLICATE_LIB_OK` is set only when a COLMAP scene is loaded, not when
+  `metalsplat.data` is imported.
+- The Metal ops raise an error for tensors of the wrong device, dtype or
+  shape. The 3DGS depth map and `final_T`, which have no gradient, no longer
+  claim to require one.
+
+### Fixed
+
+- Wrong gradients from the rasterizer backward with `tile_size` under 16.
+- Gaussians cut off at tile borders and at the edge of the image.
+- `eval_sh` read other gaussians' coefficients when asked for a higher
+  degree than the model stores.
+- The 3D filter's radius was sqrt(5) times too small.
+- Rebuilding a model during densify, prune or seed clamped its opacities and
+  normalised its quaternions; carried-over gaussians are now bit-identical.
+- COLMAP intrinsics are rescaled per axis for downsampled images.
+- Seeding took its fallback depth from gaussians outside the view.
+- Models with no gaussians can be exported.
+
 ## [0.2.0] - 2026-09-21
 
 ### Added
@@ -173,6 +248,8 @@ Initial release.
 - Ruff-based linting/formatting with pre-commit hooks.
 - MIT license, PyPI classifiers, keywords, and project URLs.
 
-[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/tchauffi/metalsplat/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/tchauffi/metalsplat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/tchauffi/metalsplat/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/tchauffi/metalsplat/releases/tag/v0.1.0

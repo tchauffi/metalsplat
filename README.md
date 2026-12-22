@@ -136,9 +136,8 @@ harmonics (see below). It defaults to `3`, the 3DGS default.
 The training loss (`metalsplat/losses.py`) is the standard 3DGS objective:
 `(1 - lambda) * L1 + lambda * D-SSIM`, `D-SSIM = (1 - SSIM) / 2`, with the
 paper's default `lambda = 0.2` (`LAMBDA_DSSIM` in the script). On MPS,
-SSIM runs as a fused Metal kernel (a separable Gaussian window, forward and
-backward in two passes each); `ssim(fused=False)` selects the plain-torch
-version it is tested against.
+SSIM and L1 run together as one fused Metal kernel each way;
+`ssim(fused=False)` selects the plain-torch version it is tested against.
 
 The trained scene is saved to a standard 3D Gaussian Splatting `.ply` file
 at the end (`metalsplat.save_ply`, `metalsplat/export.py`) -- the de facto
@@ -167,7 +166,8 @@ uv run --group eval python examples/evaluate_blender.py \
 ```
 
 All 8 scenes, 30k steps at 800x800 on an M-series GPU, scored on the 200
-test views each:
+test views each. The training times and frame rates predate most of the
+speedups in 0.4.0: lego now trains in 8 minutes.
 
 | Scene | PSNR | SSIM | LPIPS | Gaussians | Train | Render | 3DGS paper PSNR |
 |---|---|---|---|---|---|---|---|
@@ -247,7 +247,9 @@ and pass `sh_rest_grad=optimizer.updates_rest()` to `render`.
 
 `examples/profile_step.py` times every stage of one training step on a
 trained model: forward and backward of each pipeline stage, the optimizer
-and the strategy's work. Lego, 245k gaussians, 800x800, default strategy:
+and the strategy's work. Lego, 245k gaussians, 800x800, default strategy,
+measured partway through the 0.4.0 speedups (the whole step now takes
+16.6 ms):
 
 | Stage | ms | Share |
 |---|---|---|
