@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The source distribution is a pax tar archive, the format PyPI will
+  require; 0.4.1's used GNU headers. Building from source now needs
+  `uv_build` 0.13 or newer.
+
 ## [0.4.1] - 2026-12-22
 
 The first version on PyPI: `uv add metalsplat` or `pip install metalsplat`.

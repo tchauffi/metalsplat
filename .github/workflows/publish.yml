@@ -32,6 +32,15 @@ jobs:
       - name: Build
         run: uv build
 
+      # PyPI will reject other tar formats. A GNU header reads "ustar " here.
+      - name: Check that the sdist is a pax archive
+        run: |
+          python3 - dist/*.tar.gz <<'EOF'
+          import gzip, sys
+          header = gzip.open(sys.argv[1]).read(512)
+          assert header[257:263] == b"ustar\0" and header[156:157] in b"xg", header[257:265]
+          EOF
+
       - name: Check the PyPI page
         run: uvx twine check --strict dist/*
 
