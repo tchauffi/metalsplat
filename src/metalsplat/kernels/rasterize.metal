@@ -15,6 +15,43 @@ inline float gaussian_alpha(float2 d, float a, float b, float c, float opacity, 
     return min(0.99, opacity * exp(power));
 }
 
+// Sub-tile culling, used by both passes. A tile's list holds every gaussian
+// touching any of its pixels, but most touch only a few. So each SIMD group
+// covers a compact 8x4 block of the tile, tests the batch against that block
+// (each lane takes a share of the batch), and its pixels walk only the
+// gaussians that can reach the block. The per-pixel alpha test is unchanged
+// and the block test errs towards keeping, so the image is bit-identical.
+// Lego, 245k gaussians, 800x800: forward + backward + loss 14.3 -> 12.5 ms.
+
+// Pixel of a 16x16 tile for thread `idx`, numbered block by block: 32
+// consecutive threads (a SIMD group) cover 8x4 pixels, not a 16x2 strip.
+// Other tile sizes keep Metal's order; the culling is correct for any order.
+inline uint2 tile_pixel(uint idx, uint2 local_pos, int tile_size) {
+    if (tile_size != 16) return local_pos;
+    return uint2((idx & 7u) + ((idx >> 5) & 1u) * 8u,
+                 ((idx >> 3) & 3u) + ((idx >> 6) & 3u) * 4u);
+}
+
+// Minimum over dy in [lo, hi] of a dx^2 + 2b dx dy + c dy^2, less a margin for
+// the cancellation between its terms.
+inline float edge_q(float dx, float lo, float hi, float a, float b, float c) {
+    float dy = clamp(-b * dx / c, lo, hi);
+    float aa = a * dx * dx, cc = c * dy * dy;
+    return aa + 2.0 * b * dx * dy + cc - 1e-5 * (aa + cc);
+}
+
+// False only if alpha < 1/255 everywhere in the rectangle [lo, hi]. With the
+// mean outside it, the quadratic form is smallest on one of the four edges.
+inline bool touches_block(float2 mean, float3 cn, float opacity, float2 lo, float2 hi) {
+    float2 l = lo - mean, h = hi - mean;
+    if (all(l <= 0.0) && all(h >= 0.0)) return true;
+    float t = 2.0 * log(255.0 * opacity);  // alpha >= 1/255 iff q <= t
+    t += 0.005 * fabs(t) + 1e-3;            // so rounding only ever keeps
+    float q = min(min(edge_q(l.x, l.y, h.y, cn.x, cn.y, cn.z), edge_q(h.x, l.y, h.y, cn.x, cn.y, cn.z)),
+                  min(edge_q(l.y, l.x, h.x, cn.z, cn.y, cn.x), edge_q(h.y, l.x, h.x, cn.z, cn.y, cn.x)));
+    return !(q > t);
+}
+
 // Forward. The threadgroup walks its tile's list in batches: each batch is
 // loaded once into threadgroup memory (every pixel of the tile reads every
 // gaussian, so this replaces T*T device reads with one), and the walk stops
@@ -42,7 +79,9 @@ kernel void rasterize_forward(
     device int* out_last_contributor,                     // (H,W)
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint2 local_pos [[thread_position_in_threadgroup]],
-    uint local_idx [[thread_index_in_threadgroup]])
+    uint local_idx [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_width [[threads_per_simdgroup]])
 {
     threadgroup float2 sh_mean[FORWARD_BATCH];
     threadgroup float3 sh_conic[FORWARD_BATCH];
@@ -51,8 +90,13 @@ kernel void rasterize_forward(
     threadgroup float sh_depth[FORWARD_BATCH];
     threadgroup atomic_uint n_done;
 
-    uint px = tg_pos.x * uint(tile_size) + local_pos.x;
-    uint py = tg_pos.y * uint(tile_size) + local_pos.y;
+    uint2 lp = tile_pixel(local_idx, local_pos, tile_size);
+    uint px = tg_pos.x * uint(tile_size) + lp.x;
+    uint py = tg_pos.y * uint(tile_size) + lp.y;
+    // Lanes present: a tile under 32 pixels fills only part of a SIMD group.
+    uint width = min(simd_width, simd_max(lane) + 1);
+    float2 block_lo = float2(simd_min(px), simd_min(py)) + 0.5;
+    float2 block_hi = float2(simd_max(px), simd_max(py)) + 0.5;
     // No early return: every thread must reach the barriers below, so
     // out-of-bounds threads stay alive, already "done".
     bool inside = (px < uint(img_width)) && (py < uint(img_height));
@@ -89,7 +133,16 @@ kernel void rasterize_forward(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (atomic_load_explicit(&n_done, memory_order_relaxed) == n_threads) break;
 
-        for (int j = 0; j < count && !done; j++) {
+        // Bit s: gaussian s of the batch can reach this SIMD group's block.
+        uint masks[FORWARD_BATCH / 32] = {0};
+        for (int s = int(lane); s < count; s += int(width))
+            if (touches_block(sh_mean[s], sh_conic[s], sh_opacity[s], block_lo, block_hi))
+                masks[s / 32] |= 1u << (s % 32);
+        for (int w = 0; w < FORWARD_BATCH / 32; w++) masks[w] = simd_or(masks[w]);
+
+        for (int w = 0; w < FORWARD_BATCH / 32 && !done; w++)
+        for (uint m = masks[w]; m != 0; m &= m - 1) {
+            int j = w * 32 + int(ctz(m));
             float2 d = pixel_center - sh_mean[j];
             float3 cn = sh_conic[j];
             float power;
@@ -149,6 +202,7 @@ kernel void rasterize_forward(
 // with more groups than that (tile_size > 16) skip the merge.
 #define BACKWARD_BATCH 48
 #define MERGED_GROUPS 8
+#define BWORDS ((BACKWARD_BATCH + 31) / 32)  // mask words per batch
 
 struct SplatGrad {
     packed_float3 color;
@@ -204,19 +258,25 @@ kernel void rasterize_backward(
     uint local_idx [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]],
-    uint num_groups [[simdgroups_per_threadgroup]])
+    uint num_groups [[simdgroups_per_threadgroup]],
+    uint simd_width [[threads_per_simdgroup]])
 {
     threadgroup atomic_int tile_last;
     threadgroup SplatGrad partial[MERGED_GROUPS][BACKWARD_BATCH];
-    threadgroup bool touched[MERGED_GROUPS][BACKWARD_BATCH];
+    threadgroup uint touched[MERGED_GROUPS][BWORDS];
     threadgroup float2 sh_mean[BACKWARD_BATCH];
     threadgroup float3 sh_conic[BACKWARD_BATCH];
     threadgroup float sh_opacity[BACKWARD_BATCH];
     threadgroup float3 sh_color[BACKWARD_BATCH];
     threadgroup int sh_gid[BACKWARD_BATCH];
 
-    uint px = tg_pos.x * uint(tile_size) + local_pos.x;
-    uint py = tg_pos.y * uint(tile_size) + local_pos.y;
+    uint2 lp = tile_pixel(local_idx, local_pos, tile_size);
+    uint px = tg_pos.x * uint(tile_size) + lp.x;
+    uint py = tg_pos.y * uint(tile_size) + lp.y;
+    // Lanes present: a tile under 32 pixels fills only part of a SIMD group.
+    uint width = min(simd_width, simd_max(lane) + 1);
+    float2 block_lo = float2(simd_min(px), simd_min(py)) + 0.5;
+    float2 block_hi = float2(simd_max(px), simd_max(py)) + 0.5;
     // No early return: simd_sum below requires every lane of the SIMD group
     // to reach it, so out-of-bounds threads stay alive and contribute zero.
     bool inside = (px < uint(img_width)) && (py < uint(img_height));
@@ -265,7 +325,19 @@ kernel void rasterize_backward(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int j = count - 1; j >= 0; j--) {
+        uint masks[BWORDS] = {0};  // gaussians that can reach this group's block
+        uint hit[BWORDS] = {0};    // those that at least one lane composited
+        for (int s = int(lane); s < count; s += int(width))
+            if (batch_start + s <= simd_last &&
+                touches_block(sh_mean[s], sh_conic[s], sh_opacity[s], block_lo, block_hi))
+                masks[s / 32] |= 1u << (s % 32);
+        for (int w = 0; w < BWORDS; w++) masks[w] = simd_or(masks[w]);
+
+        for (int w = BWORDS - 1; w >= 0; w--)
+        for (uint m = masks[w]; m != 0;) {
+            int bit = 31 - int(clz(m));
+            m &= ~(1u << bit);
+            int j = w * 32 + bit;
             float3 g_color = float3(0.0);
             float3 g_conic = float3(0.0);
             float2 g_mean = float2(0.0);
@@ -320,8 +392,8 @@ kernel void rasterize_backward(
             // simd_any is uniform across the group, so the simd_sums below
             // it are still reached by every lane or by none.
             bool any_lane = simd_any(composited);
-            if (merge && lane == 0) touched[group][j] = any_lane;
             if (!any_lane) continue;
+            hit[w] |= 1u << bit;
             SplatGrad sum;
             sum.color = packed_float3(simd_sum(g_color));
             sum.opacity = simd_sum(g_opacity);
@@ -335,12 +407,13 @@ kernel void rasterize_backward(
             }
         }
         if (!merge) continue;
+        if (lane == 0) for (int w = 0; w < BWORDS; w++) touched[group][w] = hit[w];
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int j = int(local_idx); j < count; j += tile_size * tile_size) {
             SplatGrad sum = {packed_float3(0.0), 0.0, packed_float3(0.0), packed_float2(0.0), 0.0};
             for (uint q = 0; q < num_groups; ++q) {
-                if (!touched[q][j]) continue;
+                if (!(touched[q][j / 32] & (1u << (j % 32)))) continue;
                 sum.color += partial[q][j].color;
                 sum.opacity += partial[q][j].opacity;
                 sum.conic += partial[q][j].conic;

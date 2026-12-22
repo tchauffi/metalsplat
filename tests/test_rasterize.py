@@ -464,6 +464,50 @@ def test_tiles_that_saturate_early_on_an_uneven_image(tile_size):
         assert torch.allclose(got.grad.cpu(), want.grad, atol=2e-3, rtol=2e-2), name
 
 
+@pytest.mark.parametrize("tile_size", [4, 6, 16, 32])
+def test_block_culling_keeps_every_contributing_gaussian(tile_size):
+    """Thin splats at every angle and round sub-pixel ones, most missing most
+    of a tile's 8x4 blocks: a block test that dropped one it should keep
+    would change the image or lose gradient against the brute force.
+    Tile sizes 4 and 6 leave SIMD groups partly filled.
+    """
+    w, h, n = 40, 27, 600
+    g = torch.Generator().manual_seed(2)
+    means2d = torch.rand(n, 2, generator=g) * torch.tensor([44.0, 31.0]) - 2.0
+    depths = torch.rand(n, generator=g) * 5.0 + 1.0
+    angle = torch.rand(n, generator=g) * math.pi
+    long = torch.rand(n, generator=g) * 6.0 + 0.4
+    thin = torch.full((n,), 0.4)
+    c, s = angle.cos(), angle.sin()
+    p, q = 1.0 / long**2, 1.0 / thin**2
+    conics = torch.stack(
+        [p * c * c + q * s * s, (p - q) * c * s, p * s * s + q * c * c], dim=-1
+    )
+    # Down to below the 1/255 cutoff; faint enough overall not to saturate.
+    opacities = torch.rand(n, generator=g) ** 3 * 0.5 + 0.002
+    colors = torch.rand(n, 3, generator=g)
+    radii, valid = 3.0 * long, torch.ones(n)
+
+    want = [t.clone().requires_grad_() for t in (means2d, conics, opacities, colors)]
+    ref = rasterize_gaussians_ref(
+        want[0], depths, want[1], want[2], want[3], valid, w, h
+    )
+    grad_out = torch.rand(*ref.shape, generator=g)
+    (ref * grad_out).sum().backward()
+
+    got = [t.to("mps").requires_grad_() for t in (means2d, conics, opacities, colors)]
+    image = rasterize_gaussians(
+        got[0], depths.to("mps"), got[1], got[2], got[3], radii.to("mps"),
+        valid.to("mps"), w, h, tile_size=tile_size,
+    )  # fmt: skip
+    (image * grad_out.to("mps")).sum().backward()
+    torch.mps.synchronize()
+
+    assert torch.allclose(image.cpu(), ref, atol=1e-4)
+    for name, a, b in zip(("means2d", "conics", "opacities", "colors"), got, want):
+        assert torch.allclose(a.grad.cpu(), b.grad, atol=2e-3, rtol=2e-2), name
+
+
 def _brute_force_counts(means2d, depths, conics, opacities, valid, mask, w, h):
     """Per pixel, front to back: count the gaussians composited (alpha >=
     1/255, before the transmittance would fall below 1e-4)."""
