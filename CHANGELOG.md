@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.0] - 2026-12-23
 
-2DGS trains 1.6x faster and much better: a wrong gradient in its normal loss,
+2DGS trains 1.8x faster and much better: a wrong gradient in its normal loss,
 there since 0.2.0, is fixed. 3DGS training is 10% faster.
 
 **2DGS users:** put a normal loss weight that was lowered to keep training
