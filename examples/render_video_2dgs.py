@@ -48,6 +48,7 @@ RENDER_SCALE = 0.75  # fraction of capture resolution, per pane
 # applies here, and 720 frames x 4 sub-frames is the setting its measured
 # flicker table lands on. Costs 4x the renders.
 SHUTTER_SAMPLES = 4
+ORBIT_SCALE = 1.25  # a little outside the capture orbit, so the whole table fits
 BOB_AMPLITUDE = 0.06  # gentle vertical drift, as a fraction of orbit radius
 STILL_FRAME = 0  # which frame to also save as the static README image
 
@@ -88,6 +89,7 @@ def build_camera_path(
     of motion, so they can be averaged into it.
     """
     centre, up, right, radius, height = fit_orbit_frame(cameras)
+    radius *= ORBIT_SCALE
     forward = torch.linalg.cross(up, right)
     target = points.cpu().median(dim=0).values  # robust to SfM outliers
 
