@@ -44,7 +44,7 @@ from metalsplat.optim import NEW_GAUSSIAN
 from metalsplat.rendering import contribution_counts, render
 from metalsplat.sh_color import logit
 from metalsplat.splat_model import SplatModel
-from metalsplat.training import GaussianTrainingState
+from metalsplat.training import SORT_INTERVAL, GaussianTrainingState
 from metalsplat.utils.quaternion import quat_to_rotmat
 
 
@@ -144,6 +144,8 @@ class DefaultStrategy(Strategy):
                 state.model, prune_opacity_thresh=self.prune_opacity
             )
             state.replace_model(model, prune_index)
+        if step % SORT_INTERVAL == 0:
+            state.sort_by_position()
         return message
 
     def densify_mask(self, state: GaussianTrainingState) -> torch.Tensor | None:
@@ -402,6 +404,8 @@ class MCMCStrategy(Strategy):
             message = f"mcmc: relocated {n_relocated}, added {n_added}"
             state.reset_accumulators()
         self.inject_noise(state.model, lr_means)
+        if step % SORT_INTERVAL == 0:
+            state.sort_by_position()
         return message
 
     def _sample(self, model: SplatModel, candidates: torch.Tensor, n: int):

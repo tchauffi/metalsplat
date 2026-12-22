@@ -129,6 +129,7 @@ from metalsplat.losses import (
 )
 from metalsplat.optim import SparseAdam, sh_lr_scale
 from metalsplat.training import (
+    SORT_INTERVAL,
     GaussianTrainingState,
     calibrate_initial_scale,
     estimate_scene_scale,
@@ -575,6 +576,9 @@ def main() -> None:
                     f"  prune @ step {step}: -{n_pruned} (n={state.model.num_points})",
                     flush=True,
                 )
+
+        if step % SORT_INTERVAL == 0:
+            state.sort_by_position()
 
         if SH_DEGREE_INTERVAL and step % SH_DEGREE_INTERVAL == 0:
             active = state.model.increase_sh_degree()

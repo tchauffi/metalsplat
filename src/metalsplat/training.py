@@ -26,6 +26,9 @@ from metalsplat.filter3d import carry_filter_3d
 from metalsplat.optim import migrate_optimizer_state
 from metalsplat.splat_model import SplatModel
 
+# Steps between GaussianTrainingState.sort_by_position calls.
+SORT_INTERVAL = 1000
+
 
 class GaussianTrainingState:
     """The model being trained plus its per-gaussian training state.
@@ -102,6 +105,52 @@ class GaussianTrainingState:
         )
         self.model = model
         self.reset_accumulators()
+
+    @torch.no_grad()
+    def sort_by_position(self) -> None:
+        """Reorders the gaussians so that neighbours in space are neighbours
+        in memory (see `morton_order`), with everything indexed by them.
+
+        Renders and gradients are unchanged, except for the order of
+        gaussians at exactly equal depth. The kernels read a tile's gaussians
+        from nearby memory, which makes steps 2-5% faster (at 245k-330k
+        gaussians); densification scatters them again, so call it every
+        SORT_INTERVAL steps or so. It takes ~30 ms.
+        """
+        order = morton_order(self.model.means.detach())
+        accumulators = {
+            name: None if value is None else value[order]
+            for name, value in (
+                ("grad_accum", self.grad_accum),
+                ("grad_count", self.grad_count),
+                ("pixel_count", self.pixel_count),
+            )
+        }
+        self.replace_model(self.model.select(order), order)
+        for name, value in accumulators.items():
+            setattr(self, name, value)
+
+
+def morton_order(points: torch.Tensor, sample_size: int = 100_000) -> torch.Tensor:
+    """(N,) indices sorting (N, 3) `points` along a Z-order curve: points
+    close on the curve are close in space.
+
+    The curve's 2^16 cells per axis cover the 1st to 99th percentile of the
+    points, so that a few distant ones do not squeeze the rest into one cell;
+    points outside are clamped to its border.
+    """
+    n = points.shape[0]
+    if n < 2:
+        return torch.arange(n, device=points.device)
+    sample = points[:: max(1, n // sample_size)]
+    lo = torch.quantile(sample, 0.01, dim=0)
+    extent = (torch.quantile(sample, 0.99, dim=0) - lo).max().clamp_min(1e-12)
+    cells = (((points - lo) / extent).clamp(0.0, 1.0) * 65535.0).long()
+    code = torch.zeros(n, dtype=torch.int64, device=points.device)
+    for bit in range(16):
+        for axis in range(3):
+            code |= ((cells[:, axis] >> bit) & 1) << (3 * bit + axis)
+    return torch.argsort(code, stable=True)
 
 
 def estimate_scene_scale(points: torch.Tensor, sample_size: int = 5000) -> float:

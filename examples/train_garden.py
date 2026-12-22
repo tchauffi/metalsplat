@@ -32,6 +32,7 @@ from metalsplat.optim import SparseAdam, sh_lr_scale
 from metalsplat.seed import seed_uncovered_regions
 from metalsplat.strategy import FastGSStrategy
 from metalsplat.training import (
+    SORT_INTERVAL,
     GaussianTrainingState,
     calibrate_initial_scale,
     estimate_scene_scale,
@@ -441,6 +442,9 @@ def main() -> None:
                 f"(n={state.model.num_points})",
                 flush=True,
             )
+
+        if step % SORT_INTERVAL == 0:
+            state.sort_by_position()
 
         if FILTER_3D_SCALE and FILTER_3D_REFRESH and step % FILTER_3D_REFRESH == 0:
             # Means drift between refreshes, so inheritance is only an
