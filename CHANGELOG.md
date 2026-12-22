@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+2DGS trains 1.8x faster and much better: a wrong gradient in its normal loss,
+there since 0.2.0, is fixed. 3DGS training is 10% faster.
+
+**2DGS users:** put a normal loss weight that was lowered to keep training
+stable back to about 0.05, and train again. Existing models still render the
+same.
+
 ### Added
 
 - `examples/train_blender_2dgs.py`: 2DGS on NeRF-Synthetic scenes, trained
@@ -306,7 +315,8 @@ Initial release.
 - Ruff-based linting/formatting with pre-commit hooks.
 - MIT license, PyPI classifiers, keywords, and project URLs.
 
-[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/tchauffi/metalsplat/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tchauffi/metalsplat/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/tchauffi/metalsplat/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tchauffi/metalsplat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tchauffi/metalsplat/compare/v0.2.0...v0.3.0
